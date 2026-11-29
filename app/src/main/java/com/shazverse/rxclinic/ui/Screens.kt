@@ -109,6 +109,8 @@ private fun roleScreen(role: String) = when (role) {
 @Composable
 fun RxApp(vm: CallViewModel, withMedia: (() -> Unit) -> Unit) {
     var screen by rememberSaveable { mutableStateOf(Screen.Home) }
+    // App closed during the first-sign-in password change: that session can't be used, so sign in again.
+    remember { if (vm.prefs.mustChange && vm.prefs.staffRole != null) { vm.prefs.staffRole?.let { vm.prefs.saveSession(it, null) }; vm.prefs.mustChange = false }; true }
     var showSettings by remember { mutableStateOf(false) }
     var caseId by rememberSaveable { mutableStateOf("") }
     var loginRole by rememberSaveable { mutableStateOf("doctor") }

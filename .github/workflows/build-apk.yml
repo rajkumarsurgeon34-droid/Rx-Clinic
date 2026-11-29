@@ -10,6 +10,12 @@ on:
       - "wrangler.toml"
       - "package.json"
       - "README.md"
+  pull_request:
+    paths-ignore:
+      - "server/**"
+      - "wrangler.toml"
+      - "package.json"
+      - "README.md"
   workflow_dispatch:
 
 permissions:
@@ -53,13 +59,17 @@ jobs:
           cp keystore/debug.keystore ~/.android/debug.keystore
 
       - name: Build APK
-# On every push: only checks that the app code compiles (no APK).
-# To make the APK: Actions → Build APK → Run workflow.
         env:
           # Optional: add a repository variable RX_CLINIC_SERVER_URL so the app
           # comes pre-filled with your Rx Clinic server address.
           RX_CLINIC_SERVER_URL: ${{ vars.RX_CLINIC_SERVER_URL }}
-        run: gradle :app:assembleDebug --stacktrace
+        # Maven Central sometimes answers 429 (too many requests); wait and try again before failing.
+        run: |
+          for i in 1 2 3; do
+            gradle :app:assembleDebug --stacktrace && exit 0
+            echo "Build attempt $i failed; retrying in $((i * 60)) s"; sleep $((i * 60))
+          done
+          exit 1
 
       - name: Rename APK
         if: github.event_name == 'workflow_dispatch'
