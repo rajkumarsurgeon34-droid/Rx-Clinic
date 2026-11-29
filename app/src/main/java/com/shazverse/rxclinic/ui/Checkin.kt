@@ -2,7 +2,12 @@
 
 package com.shazverse.rxclinic.ui
 
+import android.app.Activity
+import android.content.Intent
+import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +30,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,8 +63,8 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.Locale
 
-private val LANGS = listOf("en" to "English", "ta" to "தமிழ்", "hi" to "हिन्दी")
-private val LOCALES = mapOf("en" to Locale("en", "IN"), "ta" to Locale("ta", "IN"), "hi" to Locale("hi", "IN"))
+private val LANGS = listOf("en" to "English", "ta" to "தமிழ்", "hi" to "हिन्दी", "te" to "తెలుగు", "kn" to "ಕನ್ನಡ", "ml" to "മലയാളം")
+private val LOCALES = LANGS.associate { (k, _) -> k to Locale(k, "IN") }
 
 private val T: Map<String, Map<String, String>> = mapOf(
     "en" to mapOf(
@@ -75,6 +81,7 @@ private val T: Map<String, Map<String, String>> = mapOf(
         "token" to "Your token", "another" to "Next patient", "urgent" to "Please tell the staff at the desk right now.",
         "need" to "Please fill in name, age and sex, and tick the box.", "retry" to "Try again", "q" to "Question",
         "voice" to "Read questions aloud", "novoice" to "No voice for this language on this phone. Questions will show as text.",
+        "speak" to "Speak your answer", "nomic" to "Voice typing isn't available on this phone. Please tap or type your answer.",
     ),
     "ta" to mapOf(
         "welcome" to "வணக்கம். மருத்துவரைப் பார்க்கும் முன் சில கேள்விகள்",
@@ -90,6 +97,7 @@ private val T: Map<String, Map<String, String>> = mapOf(
         "token" to "உங்கள் டோக்கன்", "another" to "அடுத்த நோயாளி", "urgent" to "உடனே வரவேற்பு மேசையில் உள்ள ஊழியரிடம் சொல்லுங்கள்.",
         "need" to "பெயர், வயது, பாலினம் நிரப்பி, பெட்டியைத் தேர்வு செய்யுங்கள்.", "retry" to "மீண்டும் முயற்சி", "q" to "கேள்வி",
         "voice" to "கேள்விகளைச் சத்தமாகப் படி", "novoice" to "இந்தக் கைபேசியில் தமிழ் குரல் இல்லை. கேள்விகள் எழுத்தில் காட்டப்படும்.",
+        "speak" to "உங்கள் பதிலைப் பேசுங்கள்", "nomic" to "இந்தக் கைபேசியில் குரல் தட்டச்சு இல்லை. பதிலைத் தொட்டு அல்லது எழுதித் தாருங்கள்.",
     ),
     "hi" to mapOf(
         "welcome" to "नमस्ते। डॉक्टर से मिलने से पहले कुछ सवाल",
@@ -105,6 +113,55 @@ private val T: Map<String, Map<String, String>> = mapOf(
         "token" to "आपका टोकन", "another" to "अगला मरीज़", "urgent" to "कृपया अभी डेस्क पर स्टाफ़ को बताएँ।",
         "need" to "नाम, उम्र और लिंग भरें, और बॉक्स पर टिक करें।", "retry" to "फिर से कोशिश करें", "q" to "सवाल",
         "voice" to "सवाल पढ़कर सुनाएँ", "novoice" to "इस फ़ोन पर हिन्दी आवाज़ नहीं है। सवाल लिखकर दिखेंगे।",
+        "speak" to "अपना जवाब बोलें", "nomic" to "इस फ़ोन पर बोलकर लिखने की सुविधा नहीं है। कृपया जवाब चुनें या लिखें।",
+    ),
+    "te" to mapOf(
+        "welcome" to "నమస్కారం. డాక్టర్‌ను కలిసే ముందు కొన్ని ప్రశ్నలు",
+        "sub" to "మీ సమాధానాలు ఈ రోజు మీకు చికిత్స చేసే డాక్టర్‌కు మాత్రమే వెళ్తాయి.",
+        "name" to "పూర్తి పేరు", "age" to "వయస్సు", "phone" to "మొబైల్ నంబర్ (ఐచ్ఛికం)",
+        "Male" to "పురుషుడు", "Female" to "స్త్రీ", "Other" to "ఇతర",
+        "consent" to "డాక్టర్ చూడటానికి నా సమాధానాలను భద్రపరచడానికి నేను అంగీకరిస్తున్నాను.",
+        "start" to "ప్రారంభించండి", "type" to "లేదా మీ సమాధానం టైప్ చేయండి", "next" to "తర్వాత",
+        "thinking" to "తదుపరి ప్రశ్న సిద్ధమవుతోంది…", "saving" to "డాక్టర్ కోసం మీ వివరాలు సిద్ధమవుతున్నాయి…",
+        "thanks" to "ధన్యవాదాలు. మీ వివరాలు డాక్టర్‌కు పంపబడ్డాయి. మీ టోకెన్ పిలిచే వరకు వేచి ఉండండి.",
+        "pid" to "పేషెంట్ ID ఉంటే (ఉదా. RX100001)", "yourid" to "మీ పేషెంట్ ID",
+        "newid" to "మీ కోసం కొత్త పేషెంట్ ID తయారైంది. తదుపరి సందర్శనకు దాచుకోండి.", "keepid" to "తదుపరి సందర్శనలో ఈ IDని చూపించండి.",
+        "token" to "మీ టోకెన్", "another" to "తదుపరి పేషెంట్", "urgent" to "దయచేసి వెంటనే డెస్క్ దగ్గర సిబ్బందికి చెప్పండి.",
+        "need" to "పేరు, వయస్సు, లింగం నింపి, బాక్స్‌ను టిక్ చేయండి.", "retry" to "మళ్ళీ ప్రయత్నించండి", "q" to "ప్రశ్న",
+        "voice" to "ప్రశ్నలను గట్టిగా చదవండి", "novoice" to "ఈ ఫోన్‌లో తెలుగు గొంతు లేదు. ప్రశ్నలు అక్షరాలలో కనిపిస్తాయి.",
+        "speak" to "మీ సమాధానం చెప్పండి", "nomic" to "ఈ ఫోన్‌లో వాయిస్ టైపింగ్ లేదు. దయచేసి సమాధానం ఎంచుకోండి లేదా టైప్ చేయండి.",
+    ),
+    "kn" to mapOf(
+        "welcome" to "ನಮಸ್ಕಾರ. ವೈದ್ಯರನ್ನು ನೋಡುವ ಮೊದಲು ಕೆಲವು ಪ್ರಶ್ನೆಗಳು",
+        "sub" to "ನಿಮ್ಮ ಉತ್ತರಗಳು ಇಂದು ನಿಮಗೆ ಚಿಕಿತ್ಸೆ ನೀಡುವ ವೈದ್ಯರಿಗೆ ಮಾತ್ರ ಹೋಗುತ್ತವೆ.",
+        "name" to "ಪೂರ್ಣ ಹೆಸರು", "age" to "ವಯಸ್ಸು", "phone" to "ಮೊಬೈಲ್ ಸಂಖ್ಯೆ (ಐಚ್ಛಿಕ)",
+        "Male" to "ಪುರುಷ", "Female" to "ಮಹಿಳೆ", "Other" to "ಇತರೆ",
+        "consent" to "ವೈದ್ಯರು ನೋಡಲು ನನ್ನ ಉತ್ತರಗಳನ್ನು ಉಳಿಸಲು ನಾನು ಒಪ್ಪುತ್ತೇನೆ.",
+        "start" to "ಪ್ರಾರಂಭಿಸಿ", "type" to "ಅಥವಾ ನಿಮ್ಮ ಉತ್ತರವನ್ನು ಟೈಪ್ ಮಾಡಿ", "next" to "ಮುಂದೆ",
+        "thinking" to "ಮುಂದಿನ ಪ್ರಶ್ನೆ ತಯಾರಾಗುತ್ತಿದೆ…", "saving" to "ವೈದ್ಯರಿಗಾಗಿ ನಿಮ್ಮ ವಿವರಗಳು ತಯಾರಾಗುತ್ತಿವೆ…",
+        "thanks" to "ಧನ್ಯವಾದಗಳು. ನಿಮ್ಮ ವಿವರಗಳನ್ನು ವೈದ್ಯರಿಗೆ ಕಳುಹಿಸಲಾಗಿದೆ. ನಿಮ್ಮ ಟೋಕನ್ ಕರೆಯುವವರೆಗೆ ಕಾಯಿರಿ.",
+        "pid" to "ರೋಗಿಯ ID ಇದ್ದರೆ (ಉದಾ. RX100001)", "yourid" to "ನಿಮ್ಮ ರೋಗಿಯ ID",
+        "newid" to "ನಿಮಗಾಗಿ ಹೊಸ ರೋಗಿಯ ID ಮಾಡಲಾಗಿದೆ. ಮುಂದಿನ ಭೇಟಿಗೆ ಇಟ್ಟುಕೊಳ್ಳಿ.", "keepid" to "ಮುಂದಿನ ಭೇಟಿಯಲ್ಲಿ ಈ ID ತೋರಿಸಿ.",
+        "token" to "ನಿಮ್ಮ ಟೋಕನ್", "another" to "ಮುಂದಿನ ರೋಗಿ", "urgent" to "ದಯವಿಟ್ಟು ಈಗಲೇ ಡೆಸ್ಕ್‌ನಲ್ಲಿರುವ ಸಿಬ್ಬಂದಿಗೆ ತಿಳಿಸಿ.",
+        "need" to "ಹೆಸರು, ವಯಸ್ಸು, ಲಿಂಗ ತುಂಬಿ, ಬಾಕ್ಸ್ ಟಿಕ್ ಮಾಡಿ.", "retry" to "ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ", "q" to "ಪ್ರಶ್ನೆ",
+        "voice" to "ಪ್ರಶ್ನೆಗಳನ್ನು ಜೋರಾಗಿ ಓದಿ", "novoice" to "ಈ ಫೋನ್‌ನಲ್ಲಿ ಕನ್ನಡ ಧ್ವನಿ ಇಲ್ಲ. ಪ್ರಶ್ನೆಗಳು ಅಕ್ಷರಗಳಲ್ಲಿ ಕಾಣುತ್ತವೆ.",
+        "speak" to "ನಿಮ್ಮ ಉತ್ತರವನ್ನು ಹೇಳಿ", "nomic" to "ಈ ಫೋನ್‌ನಲ್ಲಿ ಧ್ವನಿ ಟೈಪಿಂಗ್ ಇಲ್ಲ. ದಯವಿಟ್ಟು ಉತ್ತರ ಆರಿಸಿ ಅಥವಾ ಟೈಪ್ ಮಾಡಿ.",
+    ),
+    "ml" to mapOf(
+        "welcome" to "നമസ്കാരം. ഡോക്ടറെ കാണുന്നതിന് മുമ്പ് ചില ചോദ്യങ്ങൾ",
+        "sub" to "നിങ്ങളുടെ ഉത്തരങ്ങൾ ഇന്ന് നിങ്ങളെ ചികിത്സിക്കുന്ന ഡോക്ടർക്ക് മാത്രമേ പോകൂ.",
+        "name" to "മുഴുവൻ പേര്", "age" to "വയസ്സ്", "phone" to "മൊബൈൽ നമ്പർ (നിർബന്ധമില്ല)",
+        "Male" to "പുരുഷൻ", "Female" to "സ്ത്രീ", "Other" to "മറ്റുള്ളവ",
+        "consent" to "ഡോക്ടർ കാണുന്നതിനായി എന്റെ ഉത്തരങ്ങൾ സൂക്ഷിക്കാൻ ഞാൻ സമ്മതിക്കുന്നു.",
+        "start" to "തുടങ്ങുക", "type" to "അല്ലെങ്കിൽ നിങ്ങളുടെ ഉത്തരം ടൈപ്പ് ചെയ്യുക", "next" to "അടുത്തത്",
+        "thinking" to "അടുത്ത ചോദ്യം തയ്യാറാകുന്നു…", "saving" to "ഡോക്ടർക്കായി നിങ്ങളുടെ വിവരങ്ങൾ തയ്യാറാകുന്നു…",
+        "thanks" to "നന്ദി. നിങ്ങളുടെ വിവരങ്ങൾ ഡോക്ടർക്ക് അയച്ചു. നിങ്ങളുടെ ടോക്കൺ വിളിക്കുന്നത് വരെ കാത്തിരിക്കുക.",
+        "pid" to "പേഷ്യന്റ് ID ഉണ്ടെങ്കിൽ (ഉദാ. RX100001)", "yourid" to "നിങ്ങളുടെ പേഷ്യന്റ് ID",
+        "newid" to "നിങ്ങൾക്കായി പുതിയ പേഷ്യന്റ് ID ഉണ്ടാക്കി. അടുത്ത സന്ദർശനത്തിനായി സൂക്ഷിക്കുക.", "keepid" to "അടുത്ത സന്ദർശനത്തിൽ ഈ ID കാണിക്കുക.",
+        "token" to "നിങ്ങളുടെ ടോക്കൺ", "another" to "അടുത്ത രോഗി", "urgent" to "ദയവായി ഇപ്പോൾ തന്നെ ഡെസ്കിലെ ജീവനക്കാരോട് പറയുക.",
+        "need" to "പേര്, വയസ്സ്, ലിംഗം നൽകി ബോക്സ് ടിക്ക് ചെയ്യുക.", "retry" to "വീണ്ടും ശ്രമിക്കുക", "q" to "ചോദ്യം",
+        "voice" to "ചോദ്യങ്ങൾ ഉറക്കെ വായിക്കുക", "novoice" to "ഈ ഫോണിൽ മലയാളം ശബ്ദം ഇല്ല. ചോദ്യങ്ങൾ എഴുത്തായി കാണിക്കും.",
+        "speak" to "നിങ്ങളുടെ ഉത്തരം പറയുക", "nomic" to "ഈ ഫോണിൽ വോയ്സ് ടൈപ്പിംഗ് ഇല്ല. ദയവായി ഉത്തരം തിരഞ്ഞെടുക്കുകയോ ടൈപ്പ് ചെയ്യുകയോ ചെയ്യുക.",
     ),
 )
 
@@ -155,6 +212,24 @@ fun CheckinScreen(vm: CallViewModel, onBack: () -> Unit) {
         val r = engine.setLanguage(LOCALES[lang] ?: Locale.ENGLISH)
         voiceMissing = r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED
         if (!voiceMissing) engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "q")
+    }
+
+    // Voice answers: Android's speech-to-text in the patient's language; the words land in the answer box to check.
+    var micMissing by remember { mutableStateOf(false) }
+    val listen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val said = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty().trim()
+            if (said.isNotEmpty()) free = (if (free.isBlank()) said else "${free.trim()} $said").take(300)
+        }
+    }
+    fun startListening() {
+        tts[0]?.stop()
+        val tag = (LOCALES[lang] ?: Locale("en", "IN")).toLanguageTag()
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag).putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, tag)
+            .putExtra(RecognizerIntent.EXTRA_PROMPT, t("speak"))
+        runCatching { listen.launch(i) }.onFailure { micMissing = true }
     }
 
     fun finish(closingLine: String) {
@@ -213,9 +288,9 @@ fun CheckinScreen(vm: CallViewModel, onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (stage == "start" || stage == "chat") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     LANGS.forEach { (k, label) ->
-                        Choice(label, lang == k, modifier = Modifier.weight(1f)) {
+                        Choice(label, lang == k) {
                             lang = k
                             if (stage == "chat" && current != null && !busy) {
                                 turns.add("user" to "(The patient switched the language to ${label}. Ask the same question again in that language and continue in it.)")
@@ -289,7 +364,13 @@ fun CheckinScreen(vm: CallViewModel, onBack: () -> Unit) {
                                         }
                                     }
                                 }
-                                OutlinedTextField(free, { free = it.take(300) }, label = { Text(t("type")) }, modifier = Modifier.fillMaxWidth())
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(free, { free = it.take(300) }, label = { Text(t("type")) }, modifier = Modifier.weight(1f))
+                                    IconButton(onClick = { startListening() }, modifier = Modifier.size(56.dp).clip(RoundedCornerShape(28.dp)).background(Ui.Teal)) {
+                                        Icon(Icons.Filled.Mic, t("speak"), tint = androidx.compose.ui.graphics.Color.White)
+                                    }
+                                }
+                                if (micMissing) Text(t("nomic"), color = Ui.Muted, fontSize = 13.sp)
                                 ErrorText(err)
                                 Button(
                                     onClick = { answer((selected.sorted().map { q.options[it] } + free.trim()).filter { it.isNotBlank() }.joinToString(", ")) },

@@ -195,6 +195,13 @@ fun FollowUpsScreen(vm: CallViewModel, onBack: () -> Unit, onSignedOut: () -> Un
         try { api.call("/api/followups/update", JSONObject().put("session", session).put("visitId", visitId).put("status", status).put("note", note)); tick++ }
         catch (e: Exception) { Toast.makeText(context, e.message ?: "Couldn't save", Toast.LENGTH_LONG).show() }
     }
+    /** Automatic reminder call (Twilio) in the patient's language, or WhatsApp when calls aren't set up. */
+    fun autoCall(visitId: String) = scope.launch {
+        try {
+            val r = api.call("/api/remind/call", JSONObject().put("session", session).put("visitId", visitId))
+            Toast.makeText(context, if (r.str("via") == "call") "Reminder call placed" else "WhatsApp reminder sent", Toast.LENGTH_SHORT).show(); tick++
+        } catch (e: Exception) { Toast.makeText(context, e.message ?: "Couldn't place the call", Toast.LENGTH_LONG).show() }
+    }
     fun saveCall(body: JSONObject) = scope.launch {
         try { api.call("/api/callbacks/save", JSONObject().put("session", session).put("callback", body)); tick++ }
         catch (e: Exception) { Toast.makeText(context, e.message ?: "Couldn't save", Toast.LENGTH_LONG).show() }
@@ -232,6 +239,7 @@ fun FollowUpsScreen(vm: CallViewModel, onBack: () -> Unit, onSignedOut: () -> Un
                     if (f.obj("follow").str("note").isNotBlank()) Text("Last call: " + f.obj("follow").str("note"), color = Ui.Muted, fontSize = 12.sp)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (p.str("phone").isNotBlank()) Button(onClick = { dial(context, p.str("phone")) }) { Icon(Icons.Filled.Call, null); Text(" ${p.str("phone")}") }
+                        if (p.str("phone").isNotBlank()) OutlinedButton(onClick = { autoCall(f.str("visitId")) }) { Text("Auto reminder call", fontSize = 12.sp) }
                         FOLLOW_STATUS.filter { it.first != "due" && it.first != st }.forEach { (k, l) -> OutlinedButton(onClick = { noteFor = "f:${f.str("visitId")}" to k }) { Text(l, fontSize = 12.sp) } }
                     }
                 }
@@ -327,6 +335,7 @@ fun PlanScreen(vm: CallViewModel, onBack: () -> Unit) {
     var tier by remember { mutableStateOf("") }
     val addons = remember { mutableStateListOf<String>() }
     var expires by remember { mutableStateOf("") }
+    var ownerCode by remember { mutableStateOf("") }
     var err by remember { mutableStateOf<String?>(null) }
     var tick by remember { mutableIntStateOf(0) }
     LaunchedEffect(tick) {
@@ -343,7 +352,7 @@ fun PlanScreen(vm: CallViewModel, onBack: () -> Unit) {
         LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item {
                 Text("You are on ${d.getJSONObject("plan").str("name")}: ${usage.optInt("doctors")} doctor logins and ${usage.optInt("staff")} staff logins in use.", color = Ui.Text)
-                Text("Price: ₹1,000 per doctor per month plus the plan's hospital fee, plus GST.", color = Ui.Muted, fontSize = 13.sp)
+                Text("Price: ₹1,000 per doctor login per month on every plan, plus GST. This month: ${rupees(d.optDouble("monthly", 0.0))}.", color = Ui.Muted, fontSize = 13.sp)
             }
             items(listOf("bronze", "silver", "gold", "platinum")) { k ->
                 val p = plans.getJSONObject(k); val sel = tier == k
@@ -351,7 +360,7 @@ fun PlanScreen(vm: CallViewModel, onBack: () -> Unit) {
                 RowCard(onClick = { tier = k; addons.retainAll { p.getJSONObject("f").optString(it) == "addon" } }) {
                     Column(Modifier.weight(1f)) {
                         Text(p.str("name"), color = Ui.Text, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-                        Text("${if (maxD >= 9999) "21+" else if (maxD == 1) "1" else if (k == "silver") "2–4" else "5–20"} doctors · ${if (maxS >= 9999) "unlimited" else maxS.toString()} staff logins · fee ${rupees(p.num("fee"))}/month", color = Ui.Muted, fontSize = 12.sp)
+                        Text("${if (maxD >= 9999) "21+" else if (maxD == 1) "1" else if (k == "silver") "2–4" else "5–20"} doctors · ${if (maxS >= 9999) "unlimited" else maxS.toString()} staff logins · ₹1,000 per doctor login/month", color = Ui.Muted, fontSize = 12.sp)
                         val f = p.getJSONObject("f")
                         Text(f.keys().asSequence().filter { f.opt(it) == true }.joinToString(", ") { names.str(it) }, color = Ui.Text, fontSize = 12.sp)
                     }
@@ -374,13 +383,15 @@ fun PlanScreen(vm: CallViewModel, onBack: () -> Unit) {
             item {
                 OutlinedTextField(expires, { expires = it.take(10) }, label = { Text("Licence valid until (YYYY-MM-DD)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Text("Shown on the sign-in page and the web portal.", color = Ui.Muted, fontSize = 12.sp)
+                OutlinedTextField(ownerCode, { ownerCode = it.take(64) }, label = { Text("ShazVerse owner code (if asked)") }, singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
             }
             item { ErrorText(err) }
             item {
                 Button(onClick = {
                     scope.launch {
                         try {
-                            api.call("/api/plan/set", JSONObject().put("session", session).put("tier", tier).put("addons", JSONArray(addons.toList())).put("expires", expires))
+                            api.call("/api/plan/set", JSONObject().put("session", session).put("tier", tier).put("addons", JSONArray(addons.toList())).put("expires", expires).put("ownerCode", ownerCode))
                             Toast.makeText(context, "Plan saved", Toast.LENGTH_SHORT).show(); err = null; tick++
                         } catch (e: Exception) { err = e.message }
                     }

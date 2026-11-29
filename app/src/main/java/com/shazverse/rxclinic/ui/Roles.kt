@@ -773,9 +773,17 @@ fun AdminScreen(vm: CallViewModel, onBack: () -> Unit, onOpen: (String) -> Unit,
     var editing by remember { mutableStateOf<JSONObject?>(null) }
     var qr by remember { mutableStateOf(false) }
     var leads by remember { mutableStateOf(false) }
+    var remind by remember { mutableStateOf<JSONObject?>(null) }
+    fun remindSet(body: JSONObject) = scope.launch {
+        try {
+            val r = api.call("/api/remind/settings", body.put("session", session)); remind = r
+            r.obj("run")?.let { Toast.makeText(context, "Reminders sent: ${it.optInt("sent")}" + (if (it.optInt("failed") > 0) ", failed: ${it.optInt("failed")}" else ""), Toast.LENGTH_LONG).show() }
+        } catch (e: Exception) { Toast.makeText(context, e.message ?: "Couldn't save", Toast.LENGTH_LONG).show() }
+    }
 
     LaunchedEffect(refresh) {
         err = null
+        runCatching { remind = api.call("/api/remind/settings", JSONObject().put("session", session)) }
         try {
             ov = api.call("/api/admin/overview", JSONObject().put("session", session))
             val st = api.call("/api/settings", JSONObject().put("session", session))
@@ -792,6 +800,24 @@ fun AdminScreen(vm: CallViewModel, onBack: () -> Unit, onOpen: (String) -> Unit,
         }
         LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item { ErrorText(err) }
+            remind?.let { r ->
+                item {
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Ui.Card).border(1.dp, Ui.Line, RoundedCornerShape(14.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Review reminder calls", color = Ui.Text, fontWeight = FontWeight.SemiBold)
+                                Text(when {
+                                    r.optBoolean("calls") -> "Automatic phone call in the patient's language, 10 am, the day before the review."
+                                    r.optBoolean("whatsapp") -> "Phone calls aren't set up (Twilio), so a WhatsApp reminder goes instead."
+                                    else -> "Not set up: add the Twilio secrets in Cloudflare (see README)."
+                                }, color = Ui.Muted, fontSize = 12.sp)
+                            }
+                            Switch(checked = r.optBoolean("auto"), onCheckedChange = { remindSet(JSONObject().put("auto", it)) })
+                        }
+                        if (r.optBoolean("calls") || r.optBoolean("whatsapp")) OutlinedButton(onClick = { remindSet(JSONObject().put("runNow", true)) }) { Text("Send tomorrow's reminders now") }
+                    }
+                }
+            }
             item {
                 val o = ov
                 Text("Today", color = Ui.Text, fontWeight = FontWeight.SemiBold, fontSize = 18.sp, fontFamily = FontFamily.Serif)

@@ -8,7 +8,8 @@ compatibility_date = "2025-01-01"
 workers_dev = true
 
 # Not secret: the LiveKit project address and key ID (same LiveKit project as SRK Meet).
-# Add these as Secrets in Cloudflare: LIVEKIT_API_SECRET, and ANTHROPIC_API_KEY (Claude) or OPENAI_API_KEY
+# Add these as Secrets in Cloudflare: LIVEKIT_API_SECRET, OPENAI_API_KEY (or ANTHROPIC_API_KEY),
+# optional: TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM (reminder calls), OWNER_CODE (locks plan changes)
 [vars]
 LIVEKIT_URL = "wss://srk-meet-6n4nciq0.livekit.cloud"
 LIVEKIT_API_KEY = "APIQnxPPJ6GZhGT"
@@ -32,3 +33,8 @@ binding = "AI"
 [[r2_buckets]]
 binding = "FILES"
 bucket_name = "rxclinic-files"
+
+# Every morning at 10:00 India time: automatic reminder calls for reviews due tomorrow
+# (needs TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM secrets; else WhatsApp if set up).
+[triggers]
+crons = ["30 4 * * *"]

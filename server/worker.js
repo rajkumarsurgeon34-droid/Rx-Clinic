@@ -485,9 +485,173 @@ async function chatOpenAIDirect(env, messages, wantJson) {
   return { json: parseJsonReply(text) };
 }
 
+// ---------- review reminder calls (Twilio voice) ----------
+// Every morning (cron in wrangler.toml) patients whose review date is tomorrow get an automatic phone call
+// in their own language: press 1 = coming, 2 = need another date (goes to the call-back list), 3 = repeat.
+// Needs the secrets TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_FROM (a Twilio number allowed to call India).
+// Without Twilio, a WhatsApp reminder is sent instead when WhatsApp is set up.
+
+const VOICE = { en: ["en-IN", "Google.en-IN-Standard-A"], ta: ["ta-IN", "Google.ta-IN-Standard-A"], hi: ["hi-IN", "Google.hi-IN-Standard-A"],
+  te: ["te-IN", "Google.te-IN-Standard-A"], kn: ["kn-IN", "Google.kn-IN-Standard-A"], ml: ["ml-IN", "Google.ml-IN-Standard-A"] };
+const CALL_TEXT = {
+  en: { msg: (n, c, d, dt) => `Hello ${n}. This is ${c}. Your review visit${d ? " with " + d : ""} is on ${dt}. Press 1 if you will come. Press 2 if you need another date. Press 3 to hear this again.`, yes: "Thank you. We will see you then.", no: "Thank you. Our staff will call you to fix another date.", none: "We did not get a reply. Please call the clinic if you need help. Thank you." },
+  ta: { msg: (n, c, d, dt) => `வணக்கம் ${n}. இது ${c}. உங்கள் மறுபரிசோதனை ${dt} அன்று. நீங்கள் வருவீர்கள் என்றால் 1 அழுத்துங்கள். வேறு தேதி வேண்டுமென்றால் 2 அழுத்துங்கள். மீண்டும் கேட்க 3 அழுத்துங்கள்.`, yes: "நன்றி. அன்று சந்திப்போம்.", no: "நன்றி. வேறு தேதிக்காக எங்கள் ஊழியர் உங்களை அழைப்பார்.", none: "பதில் கிடைக்கவில்லை. உதவி தேவைப்பட்டால் மருத்துவமனையை அழையுங்கள். நன்றி." },
+  hi: { msg: (n, c, d, dt) => `नमस्ते ${n}। यह ${c} है। आपकी दोबारा जाँच ${dt} को है। अगर आप आएँगे तो 1 दबाएँ। दूसरी तारीख़ चाहिए तो 2 दबाएँ। फिर से सुनने के लिए 3 दबाएँ।`, yes: "धन्यवाद। तब मिलते हैं।", no: "धन्यवाद। हमारा स्टाफ़ दूसरी तारीख़ के लिए आपको फ़ोन करेगा।", none: "कोई जवाब नहीं मिला। मदद चाहिए तो क्लिनिक को फ़ोन करें। धन्यवाद।" },
+  te: { msg: (n, c, d, dt) => `నమస్కారం ${n}. ఇది ${c}. మీ రివ్యూ విజిట్ ${dt} న ఉంది. మీరు వస్తే 1 నొక్కండి. వేరే తేదీ కావాలంటే 2 నొక్కండి. మళ్ళీ వినడానికి 3 నొక్కండి.`, yes: "ధన్యవాదాలు. అప్పుడు కలుద్దాం.", no: "ధన్యవాదాలు. వేరే తేదీ కోసం మా సిబ్బంది మీకు కాల్ చేస్తారు.", none: "సమాధానం రాలేదు. సహాయం కావాలంటే క్లినిక్‌కు కాల్ చేయండి. ధన్యవాదాలు." },
+  kn: { msg: (n, c, d, dt) => `ನಮಸ್ಕಾರ ${n}. ಇದು ${c}. ನಿಮ್ಮ ಮರುಪರಿಶೀಲನೆ ${dt} ರಂದು ಇದೆ. ನೀವು ಬರುವುದಾದರೆ 1 ಒತ್ತಿ. ಬೇರೆ ದಿನಾಂಕ ಬೇಕಾದರೆ 2 ಒತ್ತಿ. ಮತ್ತೆ ಕೇಳಲು 3 ಒತ್ತಿ.`, yes: "ಧನ್ಯವಾದಗಳು. ಆಗ ಭೇಟಿಯಾಗೋಣ.", no: "ಧನ್ಯವಾದಗಳು. ಬೇರೆ ದಿನಾಂಕಕ್ಕಾಗಿ ನಮ್ಮ ಸಿಬ್ಬಂದಿ ನಿಮಗೆ ಕರೆ ಮಾಡುತ್ತಾರೆ.", none: "ಉತ್ತರ ಬರಲಿಲ್ಲ. ಸಹಾಯ ಬೇಕಾದರೆ ಕ್ಲಿನಿಕ್‌ಗೆ ಕರೆ ಮಾಡಿ. ಧನ್ಯವಾದಗಳು." },
+  ml: { msg: (n, c, d, dt) => `നമസ്കാരം ${n}. ഇത് ${c} ആണ്. നിങ്ങളുടെ റിവ്യൂ സന്ദർശനം ${dt} ന് ആണ്. നിങ്ങൾ വരുമെങ്കിൽ 1 അമർത്തുക. മറ്റൊരു തീയതി വേണമെങ്കിൽ 2 അമർത്തുക. വീണ്ടും കേൾക്കാൻ 3 അമർത്തുക.`, yes: "നന്ദി. അപ്പോൾ കാണാം.", no: "നന്ദി. മറ്റൊരു തീയതിക്കായി ഞങ്ങളുടെ ജീവനക്കാർ നിങ്ങളെ വിളിക്കും.", none: "മറുപടി ലഭിച്ചില്ല. സഹായം വേണമെങ്കിൽ ക്ലിനിക്കിനെ വിളിക്കുക. നന്ദി." },
+};
+const twilioReady = (env) => !!(env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN && env.TWILIO_FROM);
+const publicUrl = (env) => String(env.PUBLIC_URL || "https://rx-clinic.rajkumarsurgeon34.workers.dev").replace(/\/+$/, "");
+const xml = (t) => String(t ?? "").replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" }[c]));
+async function voiceKey(env, id) { return b64url(await hmac(secret(env), "voice:" + id)).slice(0, 24); }
+
+/** Checks Twilio's X-Twilio-Signature (HMAC-SHA1 of the URL plus the sorted form fields). */
+async function twilioSigned(env, request, form) {
+  const sig = request.headers.get("x-twilio-signature") || "";
+  let data = request.url;
+  for (const k of [...new Set(form.keys())].sort()) data += k + form.get(k);
+  const key = await crypto.subtle.importKey("raw", enc.encode(env.TWILIO_AUTH_TOKEN), { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(data)));
+  return safeEqual(btoa(String.fromCharCode(...mac)), sig);
+}
+
+function speakDate(iso, lang) {
+  try { return new Date(iso + "T00:00:00Z").toLocaleDateString((VOICE[lang] || VOICE.en)[0], { day: "numeric", month: "long", weekday: "long", timeZone: "UTC" }); }
+  catch { return iso; }
+}
+
+/** Places one reminder call (or WhatsApp message) for a visit's review date. */
+async function remindVisit(env, id, v, by) {
+  const phone = digits(v.patient?.phone);
+  if (phone.length !== 10) throw new HttpError(400, "No 10-digit mobile number for this patient");
+  if (!v.rx?.review) throw new HttpError(400, "No review date on this prescription");
+  const c = await clinicInfo(env);
+  v.remind = v.remind && v.remind.date === v.rx.review ? v.remind : { date: v.rx.review, log: [] };
+  if (twilioReady(env)) {
+    const k = await voiceKey(env, id), base = publicUrl(env);
+    const form = new URLSearchParams({ To: "+91" + phone, From: env.TWILIO_FROM, Url: `${base}/api/voice/twiml?v=${id}&k=${k}`, Method: "POST",
+      StatusCallback: `${base}/api/voice/status?v=${id}&k=${k}`, StatusCallbackMethod: "POST", Timeout: "30" });
+    const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Calls.json`, {
+      method: "POST", headers: { authorization: "Basic " + btoa(env.TWILIO_ACCOUNT_SID + ":" + env.TWILIO_AUTH_TOKEN), "content-type": "application/x-www-form-urlencoded" }, body: form });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new HttpError(502, "Call failed: " + (j.message || res.status));
+    v.remind.log = (v.remind.log || []).concat([{ kind: "call", sid: j.sid, status: "queued", at: Date.now(), by }]).slice(-10);
+  } else if (env.WHATSAPP_TOKEN && env.WHATSAPP_PHONE_ID) {
+    const text = `Dear ${v.patient.name}, this is ${c.name}. Your review visit is on ${speakDate(v.rx.review, "en")}${v.rx.reviewNote ? " (" + v.rx.reviewNote + ")" : ""}. Please reply to confirm or to ask for another date.`;
+    const r = await fetch(`https://graph.facebook.com/v20.0/${env.WHATSAPP_PHONE_ID}/messages`, { method: "POST", headers: { authorization: `Bearer ${env.WHATSAPP_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ messaging_product: "whatsapp", to: "91" + phone, type: "text", text: { body: text } }) });
+    if (!r.ok) throw new HttpError(502, "WhatsApp reminder failed");
+    v.remind.log = (v.remind.log || []).concat([{ kind: "whatsapp", status: "sent", at: Date.now(), by }]).slice(-10);
+  } else throw new HttpError(400, "Reminder calls are not set up: add TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_FROM in the worker settings");
+  v.follow = { status: "called", note: "Automatic reminder", log: (v.follow?.log || []).concat([{ status: "called", note: "Automatic reminder", by, at: Date.now() }]).slice(-20) };
+  await putDoc(env, "visits", id, v);
+}
+
+/** Daily run: reminders for reviews due tomorrow (each visit once). */
+async function runReminders(env) {
+  const cfg = await getSetting(env, "reminders", {});
+  if (cfg.auto === false || !(twilioReady(env) || (env.WHATSAPP_TOKEN && env.WHATSAPP_PHONE_ID))) return { sent: 0, skipped: "off" };
+  const day = addDays(clinicNow(env).date, Number(cfg.daysBefore ?? 1));
+  const visits = await listDocs(env, "visits", "json_extract(data, '$.rx.review') = ?", [day]);
+  let sent = 0, failed = 0;
+  for (const v of visits.slice(0, 200)) {
+    if (["came", "booked", "not-coming"].includes(v.follow?.status) || v.remind?.date === day) continue;
+    const id = v.id; delete v.id;
+    try { await remindVisit(env, id, v, "auto"); sent++; } catch { failed++; }
+  }
+  return { day, sent, failed };
+}
+
+/** Twilio webhooks: what to say, the key pressed, and how the call ended. Form-encoded, signed by Twilio. */
+async function voiceHook(request, env, path) {
+  const url = new URL(request.url);
+  const id = url.searchParams.get("v") || "";
+  const form = new URLSearchParams(await request.text());
+  const twiml = (body) => new Response(`<?xml version="1.0" encoding="UTF-8"?><Response>${body}</Response>`, { headers: { "content-type": "text/xml" } });
+  if (request.method !== "POST" || !twilioReady(env) || !safeEqual(await voiceKey(env, id), url.searchParams.get("k") || "") || !(await twilioSigned(env, request, form))) return new Response("Forbidden", { status: 403 });
+  const v = await getDoc(env, "visits", id);
+  if (!v) return twiml("<Hangup/>");
+  const lang = VOICE[v.lang] ? v.lang : "en", [code, voice] = VOICE[lang], T = CALL_TEXT[lang];
+  const say = (t) => `<Say language="${code}" voice="${voice}">${xml(t)}</Say>`;
+  const self = `/api/voice/twiml?v=${encodeURIComponent(id)}&amp;k=${encodeURIComponent(url.searchParams.get("k"))}`;
+  const log = (patch) => { const l = v.remind?.log || []; const last = l[l.length - 1]; if (last) Object.assign(last, patch); };
+  if (path === "/api/voice/twiml") {
+    const c = await clinicInfo(env);
+    const ans = self.replace("/twiml", "/answer");
+    return twiml(`<Gather numDigits="1" timeout="8" action="${ans}" method="POST">${say(T.msg(v.patient?.name || "", c.name, v.doctor?.name || "", speakDate(v.rx?.review, lang)))}</Gather>${say(T.none)}`);
+  }
+  if (path === "/api/voice/answer") {
+    const d = form.get("Digits") || "";
+    if (d === "3") return twiml(`<Redirect method="POST">${self}</Redirect>`);
+    const status = d === "1" ? "booked" : "called";
+    const note = d === "1" ? "Confirmed on reminder call" : d === "2" ? "Asked for another date on reminder call" : "Reminder call: no key pressed";
+    v.follow = { status, note, log: (v.follow?.log || []).concat([{ status, note, by: "reminder call", at: Date.now() }]).slice(-20) };
+    log({ digit: d });
+    await putDoc(env, "visits", id, v);
+    if (d === "2") {
+      await putDoc(env, "callbacks", crypto.randomUUID(), { created: Date.now(), createdBy: "reminder call", notes: [], status: "open", patient: billPatient(v.patient), reason: `Wants another review date (was ${v.rx?.review})`, due: clinicNow(env).date });
+      await notify(env, { to: "role:staff", title: "Patient wants another review date", body: `${v.patient?.name} (${v.patient?.phone})`, link: "followups" });
+    }
+    return twiml(say(d === "1" ? T.yes : d === "2" ? T.no : T.none));
+  }
+  if (path === "/api/voice/status") {
+    const st = form.get("CallStatus") || "";
+    log({ status: st });
+    if (["no-answer", "busy", "failed"].includes(st) && v.follow?.status === "called") v.follow.status = "no-answer";
+    await putDoc(env, "visits", id, v);
+    return new Response("", { status: 204 });
+  }
+  return new Response("Not found", { status: 404 });
+}
+
+// ---------- AI reading of report photos and PDFs ----------
+// The file goes to the paid AI (OpenAI or Claude) as an image or PDF; the free Workers AI can't read files.
+const REPORT_PROMPT = `You read a medical investigation report (lab, imaging, ECG, histopathology, discharge summary) for a qualified doctor in India.
+Copy values exactly as printed; never invent a value you can't read. If the image is unclear, say so in "unreadable".
+Then interpret briefly in the light of the clinical context, if given. Suggest; the doctor decides.
+Reply with ONLY this JSON:
+{"reportType":"","reportDate":"","patientNameOnReport":"","findings":[{"test":"","value":"","unit":"","range":"","flag":"normal|high|low|abnormal|critical"}],"imagingFindings":"","impression":"one or two lines","critical":[""],"suggestedDiagnosis":"","furtherTests":[{"name":"","reason":""}],"unreadable":""}`;
+
+async function aiReadFile(env, file, b64, context) {
+  const text = REPORT_PROMPT + (context ? "\n\nClinical context:\n" + context : "");
+  const isPdf = file.type === "application/pdf";
+  if (env.ANTHROPIC_API_KEY) {
+    const block = isPdf ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: b64 } }
+      : { type: "image", source: { type: "base64", media_type: file.type, data: b64 } };
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST", headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      body: JSON.stringify({ model: env.CLAUDE_MODEL || "claude-sonnet-5-5", max_tokens: 3000, system: DOCTOR_SYSTEM + "\n\nReply with only one valid JSON object and no other text.",
+        messages: [{ role: "user", content: [block, { type: "text", text }] }] }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new HttpError(502, data?.error?.message || `AI error (${res.status})`);
+    return parseJsonReply((data.content || []).filter((c) => c.type === "text").map((c) => c.text).join(""));
+  }
+  if (env.OPENAI_API_KEY) {
+    const part = isPdf ? { type: "file", file: { filename: file.name || "report.pdf", file_data: `data:application/pdf;base64,${b64}` } }
+      : { type: "image_url", image_url: { url: `data:${file.type};base64,${b64}`, detail: "high" } };
+    const res = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST", headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: env.OPENAI_VISION_MODEL || env.OPENAI_MODEL || "gpt-4o-mini", response_format: { type: "json_object" },
+        messages: [{ role: "system", content: DOCTOR_SYSTEM }, { role: "user", content: [{ type: "text", text }, part] }] }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new HttpError(502, data?.error?.message || `AI error (${res.status})`);
+    return parseJsonReply(data?.choices?.[0]?.message?.content || "");
+  }
+  throw new HttpError(503, "Reading report photos and PDFs needs the OPENAI_API_KEY (or ANTHROPIC_API_KEY) secret in the worker settings.");
+}
+
+/** One line per finding, for the doctor's results box. */
+function reportLines(r) {
+  const f = (r.findings || []).filter((x) => x && x.test).map((x) => `${x.test} ${x.value || ""}${x.unit ? " " + x.unit : ""}${x.flag && x.flag !== "normal" ? " (" + x.flag + ")" : ""}`.trim());
+  return [r.reportType ? `${r.reportType}${r.reportDate ? " " + r.reportDate : ""}:` : "Report:", f.join(", "), r.imagingFindings || "", r.impression ? "Impression: " + r.impression : ""].filter(Boolean).join(" ");
+}
+
 // ---------- patient check-in (AI history taking) ----------
 
-const LANG_NAMES = { en: "English", ta: "Tamil", hi: "Hindi" };
+const LANG_NAMES = { en: "English", ta: "Tamil", hi: "Hindi", te: "Telugu", kn: "Kannada", ml: "Malayalam" };
 
 function intakeRules(lang, age, sex) {
   const L = LANG_NAMES[lang] || "English";
@@ -560,10 +724,12 @@ async function listDocs(env, coll, where = "", args = []) {
 // true = included, "addon" = needs the add-on switched on, false = not in the plan.
 const PLANS = {
   bronze:   { name: "Bronze",   maxDoctors: 1,    maxStaff: 3,    fee: 0,     f: { lab: "addon", diagnostics: false, ip: false, ot: false, insurance: "addon", homecare: false, mobileunit: false, chat: false, reports: false, expenses: false, goals: false, templates: false, nondrug: false, purchase: false, branches: false, bookingfee: "addon" } },
-  silver:   { name: "Silver",   maxDoctors: 4,    maxStaff: 10,   fee: 2000,  f: { lab: true, diagnostics: true, ip: true, ot: false, insurance: "addon", homecare: "addon", mobileunit: false, chat: true, reports: true, expenses: true, goals: false, templates: false, nondrug: true, purchase: false, branches: false, bookingfee: "addon" } },
-  gold:     { name: "Gold",     maxDoctors: 20,   maxStaff: 9999, fee: 7500,  f: { lab: true, diagnostics: true, ip: true, ot: "addon", insurance: true, homecare: true, mobileunit: "addon", chat: true, reports: true, expenses: true, goals: true, templates: true, nondrug: true, purchase: true, branches: false, bookingfee: true } },
-  platinum: { name: "Platinum", maxDoctors: 9999, maxStaff: 9999, fee: 20000, f: { lab: true, diagnostics: true, ip: true, ot: true, insurance: true, homecare: true, mobileunit: true, chat: true, reports: true, expenses: true, goals: true, templates: true, nondrug: true, purchase: true, branches: "addon", bookingfee: true } },
+  silver:   { name: "Silver",   maxDoctors: 4,    maxStaff: 10,   fee: 0,     f: { lab: true, diagnostics: true, ip: true, ot: false, insurance: "addon", homecare: "addon", mobileunit: false, chat: true, reports: true, expenses: true, goals: false, templates: false, nondrug: true, purchase: false, branches: false, bookingfee: "addon" } },
+  gold:     { name: "Gold",     maxDoctors: 20,   maxStaff: 9999, fee: 0,     f: { lab: true, diagnostics: true, ip: true, ot: "addon", insurance: true, homecare: true, mobileunit: true, chat: true, reports: true, expenses: true, goals: true, templates: true, nondrug: true, purchase: true, branches: false, bookingfee: true } },
+  platinum: { name: "Platinum", maxDoctors: 9999, maxStaff: 9999, fee: 0,     f: { lab: true, diagnostics: true, ip: true, ot: true, insurance: true, homecare: true, mobileunit: true, chat: true, reports: true, expenses: true, goals: true, templates: true, nondrug: true, purchase: true, branches: "addon", bookingfee: true } },
 };
+// Price: ₹1,000 a month for each active doctor login, on every plan (no separate hospital fee). GST extra.
+const PER_DOCTOR = 1000;
 const FEATURE_NAMES = { lab: "Lab", diagnostics: "Diagnostics", ip: "Inpatient", ot: "Operation theatre", insurance: "Insurance desk", homecare: "Home care", mobileunit: "Mobile unit", chat: "Patient chat", reports: "Sales reports", expenses: "Expenses ledger", goals: "Sales goals", templates: "Speciality templates", nondrug: "Non-drug items", purchase: "Supplier purchases", branches: "Branches", bookingfee: "Online booking fee" };
 
 async function planInfo(env) {
@@ -573,7 +739,7 @@ async function planInfo(env) {
   const def = PLANS[tier];
   const features = {};
   for (const [k, v] of Object.entries(def.f)) features[k] = v === true || (v === "addon" && (p.addons || []).includes(k));
-  return { tier, name: def.name, maxDoctors: def.maxDoctors, maxStaff: def.maxStaff, fee: def.fee, addons: p.addons || [], available: def.f, features,
+  return { tier, name: def.name, maxDoctors: def.maxDoctors, maxStaff: def.maxStaff, fee: def.fee, perDoctor: PER_DOCTOR, addons: p.addons || [], available: def.f, features,
     expires: p.expires, trial: !!p.trial, expired: p.expires < clinicNow(env).date };
 }
 async function needFeature(env, key) {
@@ -808,6 +974,7 @@ async function handle(request, env) {
     return json({ error: "Not found" }, 404);
   }
 
+  if (path.startsWith("/api/voice/")) return voiceHook(request, env, path);
   if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
   if (path === "/api/pay/webhook") return razorpayWebhook(request, env);
   let body = {};
@@ -834,7 +1001,7 @@ async function handle(request, env) {
       const code = randomFrom("0123456789", 6);
       const row = {
         id, created_at: Date.now(), date, time, mode, status: "booked", name, age: clean(body.age, 3), sex: clean(body.sex, 10),
-        phone, reason: clean(body.reason, 300), lang: ["en", "ta", "hi"].includes(body.lang) ? body.lang : "en", code, room: null, source: "patient", patient_id: patientId,
+        phone, reason: clean(body.reason, 300), lang: Object.hasOwn(LANG_NAMES, String(body.lang)) ? body.lang : "en", code, room: null, source: "patient", patient_id: patientId,
       };
       await D.prepare(`INSERT INTO appointments (id, created_at, date, time, mode, status, name, age, sex, phone, reason, lang, code, room, source, patient_id)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -1156,7 +1323,7 @@ async function handle(request, env) {
     case "/api/checkin/next": {
       // Open to the check-in tablet without a sign-in, so limit it (each call costs AI credit).
       if (!body.patientSession) await rateLimit(env, request, "ask", 150, 60);
-      const lang = ["en", "ta", "hi"].includes(body.lang) ? body.lang : "en";
+      const lang = Object.hasOwn(LANG_NAMES, String(body.lang)) ? body.lang : "en";
       const turns = Array.isArray(body.turns) ? body.turns.slice(-60) : [];
       const msgs = [{ role: "system", content: intakeRules(lang, clean(body.age, 3), clean(body.sex, 10)) }];
       msgs.push({ role: "user", content: "Begin the interview now with the first question." });
@@ -1172,7 +1339,7 @@ async function handle(request, env) {
       const p = body.patient || {};
       const name = clean(p.name, 60);
       if (!name) throw new HttpError(400, "Enter the patient's name");
-      const lang = ["en", "ta", "hi"].includes(body.lang) ? body.lang : "en";
+      const lang = Object.hasOwn(LANG_NAMES, String(body.lang)) ? body.lang : "en";
       const qa = (Array.isArray(body.qa) ? body.qa : []).slice(0, 60).map((x) => ({ q: clean(x?.q, 600), a: clean(x?.a, 600) }));
       let caseSheet = null;
       try { caseSheet = (await askOpenAI(env, caseSheetPrompt(qa, clean(p.age, 3), clean(p.sex, 10), lang), true)).json || null; } catch { caseSheet = null; }
@@ -1670,7 +1837,7 @@ async function handle(request, env) {
     case "/api/files/list": {
       await requireUser(env, body.session, ["doctor", "staff", "lab", "diagnostics"]);
       const pid = String(body.patientId || "").toUpperCase();
-      const rows = (await D.prepare("SELECT id, json_extract(data, '$.name') AS name, json_extract(data, '$.type') AS type, json_extract(data, '$.at') AS at, json_extract(data, '$.by') AS by, json_extract(data, '$.orderId') AS orderId FROM docs WHERE coll = 'files' AND json_extract(data, '$.patientId') = ?").bind(pid).all()).results || [];
+      const rows = (await D.prepare("SELECT id, json_extract(data, '$.name') AS name, json_extract(data, '$.type') AS type, json_extract(data, '$.at') AS at, json_extract(data, '$.by') AS by, json_extract(data, '$.orderId') AS orderId, json_extract(data, '$.aiRead.at') AS aiAt FROM docs WHERE coll = 'files' AND json_extract(data, '$.patientId') = ?").bind(pid).all()).results || [];
       return json({ files: rows.sort((a, b) => b.at - a.at) });
     }
 
@@ -2029,7 +2196,8 @@ async function handle(request, env) {
       await readSession(env, body.session);
       const pl = await planInfo(env);
       const users = (await listDocs(env, "users")).filter((u) => u.active !== false);
-      return json({ plan: pl, usage: { doctors: users.filter((u) => u.role === "doctor").length, staff: users.filter((u) => u.role !== "doctor" && u.role !== "admin").length }, plans: Object.fromEntries(Object.entries(PLANS).map(([k, v]) => [k, { name: v.name, maxDoctors: v.maxDoctors, maxStaff: v.maxStaff, fee: v.fee, f: v.f }])), featureNames: FEATURE_NAMES });
+      const nDoc = users.filter((u) => u.role === "doctor").length;
+      return json({ plan: pl, monthly: Math.max(1, nDoc) * PER_DOCTOR, perDoctor: PER_DOCTOR, usage: { doctors: nDoc, staff: users.filter((u) => u.role !== "doctor" && u.role !== "admin").length }, plans: Object.fromEntries(Object.entries(PLANS).map(([k, v]) => [k, { name: v.name, maxDoctors: v.maxDoctors, maxStaff: v.maxStaff, fee: v.fee, f: v.f }])), featureNames: FEATURE_NAMES });
     }
 
     case "/api/plan/set": {
@@ -2042,6 +2210,12 @@ async function handle(request, env) {
       const addons = (Array.isArray(body.addons) ? body.addons : []).filter((a) => PLANS[tier].f[a] === "addon");
       const old = await getSetting(env, "plan", {});
       const expires = /^\d{4}-\d{2}-\d{2}$/.test(body.expires || "") ? body.expires : old.expires;
+      // When ShazVerse sets the OWNER_CODE secret, changing the plan or the licence date needs that code.
+      if (env.OWNER_CODE && (tier !== old.tier || expires !== old.expires || JSON.stringify(addons) !== JSON.stringify(old.addons || []))) {
+        await checkLock(env, "owner");
+        if (!safeEqual(String(env.OWNER_CODE), String(body.ownerCode || ""))) { await noteFail(env, "owner"); throw new HttpError(403, "Changing the plan or licence date needs the ShazVerse owner code."); }
+        await clearFail(env, "owner");
+      }
       await setSetting(env, "plan", { tier, addons, expires, trial: body.expires ? false : !!old.trial, changedAt: Date.now() });
       return json({ plan: await planInfo(env) });
     }
@@ -2133,6 +2307,27 @@ async function handle(request, env) {
       if (x.status === "done" || x.status === "open") c.status = x.status;
       await putDoc(env, "callbacks", id, c);
       return json({ callback: Object.assign({ id }, c) });
+    }
+
+    // ----- review reminder calls -----
+    case "/api/remind/call": {
+      const me = await requireUser(env, body.session, ["doctor", "staff", "billing"]);
+      const id = String(body.visitId || "");
+      const v = await getDoc(env, "visits", id);
+      if (!v) throw new HttpError(404, "Visit not found");
+      await remindVisit(env, id, v, me.user.name || me.role);
+      return json({ ok: true, via: twilioReady(env) ? "call" : "whatsapp" });
+    }
+
+    case "/api/remind/settings": {
+      await requireUser(env, body.session, ["admin"]);
+      const cfg = await getSetting(env, "reminders", {});
+      if (typeof body.auto === "boolean") cfg.auto = body.auto;
+      if (body.daysBefore !== undefined) cfg.daysBefore = Math.min(7, Math.max(0, Math.floor(Number(body.daysBefore) || 1)));
+      await setSetting(env, "reminders", cfg);
+      const out = { auto: cfg.auto !== false, daysBefore: cfg.daysBefore ?? 1, calls: twilioReady(env), whatsapp: !!(env.WHATSAPP_TOKEN && env.WHATSAPP_PHONE_ID) };
+      if (body.runNow) out.run = await runReminders(env);
+      return json(out);
     }
 
     // ----- billing: price list -----
@@ -2443,6 +2638,21 @@ async function handle(request, env) {
       return json({ bill: Object.assign({ id: billId }, b) });
     }
 
+    // ----- AI reads an uploaded report (photo or PDF) -----
+    case "/api/ai/report": {
+      const me = await requireUser(env, body.session, ["doctor"]);
+      const id = String(body.fileId || "");
+      const f = await getDoc(env, "files", id);
+      if (!f) throw new HttpError(404, "File not found");
+      let b64 = f.data || "";
+      if (f.r2) { const obj = env.FILES ? await env.FILES.get(f.r2) : null; if (!obj) throw new HttpError(404, "File not found in storage"); b64 = await obj.text(); }
+      if (!b64) throw new HttpError(404, "The file is empty");
+      const read = await aiReadFile(env, f, b64, clean(body.context, 6000));
+      f.aiRead = { result: sanitize(read), at: Date.now(), by: me.user.name || me.role };
+      await putDoc(env, "files", id, f);
+      return json({ read, text: reportLines(read) });
+    }
+
     // ----- AI (OpenAI), for the doctor's tools -----
     case "/api/ai": {
       await requireStaff(env, body.session, ["doctor"]);
@@ -2465,6 +2675,8 @@ export default {
     }
     catch (e) { return json({ error: e.message || "Server error" }, e.status || 500); }
   },
+  // Daily cron (wrangler.toml [triggers]): review reminder calls.
+  async scheduled(event, env, ctx) { ctx.waitUntil(runReminders(env).catch(() => {})); },
 };
 
 export { allSlots, makeSession, requireStaff, issueToken, clinicNow, validAadhaar, hashPassword, checkPassword };
@@ -2744,10 +2956,10 @@ function landingPage() {
     lab: `<svg viewBox="0 0 120 100"><path d="M46 12h18M50 12v26L30 76a8 8 0 0 0 7 12h34a8 8 0 0 0 7-12L60 38V12" fill="#fff" stroke="#2d3a4a" stroke-width="3"/><path d="M36 66h38l6 12a6 6 0 0 1-5 8H35a6 6 0 0 1-5-8z" fill="#8fd3c4"/><rect x="80" y="24" width="14" height="62" rx="7" fill="#fff" stroke="#2d3a4a" stroke-width="3"/><rect x="81.5" y="52" width="11" height="32" rx="5" fill="#e0573f"/></svg>`,
   };
   const plans = [
-    ["Bronze", "Solo clinic · 1 doctor · OPD", "₹1,000", "/month"],
-    ["Silver", "2–4 doctors · OPD + inpatient", "₹1,000/doctor", "+ ₹2,000/month"],
-    ["Gold", "5–20 doctors · full hospital", "₹1,000/doctor", "+ ₹7,500/month"],
-    ["Platinum", "21+ doctors · OT · multi-speciality", "₹1,000/doctor", "+ ₹20,000/month"],
+    ["Bronze", "Solo clinic · 1 doctor · OPD", "₹1,000", "per doctor login / month"],
+    ["Silver", "2–4 doctors · OPD + inpatient", "₹1,000", "per doctor login / month"],
+    ["Gold", "5–20 doctors · full hospital · home care, mobile unit, insurance", "₹1,000", "per doctor login / month"],
+    ["Platinum", "21+ doctors · OT · multi-speciality", "₹1,000", "per doctor login / month"],
   ];
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Rx Clinic · AI hospital and clinic software</title>
@@ -3350,8 +3562,12 @@ function drawOt(){
    $("#ai").onclick=async()=>{const f=readForm($("#f"));$("#ai").disabled=true;try{const j=await aiJson("Draft the standard operative steps for: "+f.procedure+". Findings noted by the surgeon: "+(f.findings||"none yet")+". Anaesthesia: "+f.anaesthesia+". Write numbered steps as one string, in the style of an Indian operation theatre register. The surgeon will edit. Reply ONLY JSON {\\"steps\\":\\"\\",\\"closure\\":\\"\\",\\"specimen\\":\\"\\"}");
     [["steps",j.steps],["closure",j.closure],["specimen",j.specimen]].forEach(([k,x])=>{const t=$('#f textarea[name="'+k+'"]');if(x&&!t.value.trim())t.value=x});toast("Draft filled in. Edit to match what was done.")}catch(e){toast(e.message)}$("#ai").disabled=false}}
   $("#pr").onclick=()=>{const f=readForm($("#f"));modal('<div class="rep"><h2>Operation notes</h2><p><b>'+esc(p.name)+'</b> · '+esc(p.id)+' · '+dt(r.date)+' · '+esc(f.start||"")+'–'+esc(f.end||"")+'<br>Surgeon: '+esc(o.team?.surgeon||r.fields.surgeon||"")+(o.team?.assistant?" · Assistant: "+esc(o.team.assistant):"")+' · Anaesthetist: '+esc(o.team?.anaesthetist||r.fields.anaesthetist||"")+' · '+esc(f.anaesthesia)+'</p>'+OPN.filter(([k])=>f[k]).map(([k,l])=>'<h4 style="margin:10px 0 2px">'+l+'</h4><div style="white-space:pre-wrap">'+esc(f[k])+'</div>').join("")+'<p style="text-align:right;margin-top:30px">'+esc(o.team?.surgeon||r.fields.surgeon||"")+'</p></div>')}}
- else if(OTAB==="post"){const v=o.postop||{};pane.innerHTML='<div class="panel"><div class="pb" id="f"><div class="fr">'+POSTOP.map(([k,l,opts])=>opts?fld(k,l,{opts:[""].concat(opts),v:v[k]}):fld(k,l,{v:v[k]})).join("")+'</div>'+by(o.postop)+(isDoc()?'<div class="acts"><button class="btn p" id="sv">Save post-op orders</button></div>':"")+'</div></div>';
-  $("#sv")&&($("#sv").onclick=()=>otSave({postop:readForm($("#f"))},"Post-op orders saved"))}
+ else if(OTAB==="post"){const v=o.postop||{};pane.innerHTML='<div class="panel"><div class="pb" id="f"><div class="fr">'+POSTOP.map(([k,l,opts])=>opts?fld(k,l,{opts:[""].concat(opts),v:v[k]}):fld(k,l,{v:v[k]})).join("")+'</div>'+by(o.postop)+(isDoc()?'<div class="acts"><button class="btn" id="ai">Suggest with AI</button><button class="btn p" id="sv">Save post-op orders</button></div><div id="aiw"></div>':"")+'</div></div>';
+  $("#sv")&&($("#sv").onclick=()=>otSave({postop:readForm($("#f"))},"Post-op orders saved"));
+  $("#ai")&&($("#ai").onclick=async()=>{const n=o.opnote||{};$("#ai").disabled=true;
+   try{const j=await aiJson("You assist a qualified surgeon in an Indian hospital writing post-operative orders. Suggest; the surgeon decides. Adult doses by generic name, Indian notation (1-0-1). Patient: "+(p.age||"")+" years, "+(p.sex||"")+". Known drug allergy: "+(OT.allergy||"none recorded")+". Procedure: "+(n.procedure||r.fields.procedure||"")+". Anaesthesia: "+(n.anaesthesia||r.fields.anaesthesia||"")+". Findings: "+(n.findings||"not written")+". Drains: "+(n.drains||"none")+". Implants: "+(n.implants||"none")+". Blood loss: "+(n.ebl||"")+". Complications: "+(n.complications||"none")+". Reply ONLY JSON {\\"nbm\\":\\"\\",\\"fluids\\":\\"\\",\\"abx\\":\\"\\",\\"analgesia\\":\\"\\",\\"drain\\":\\"\\",\\"mobil\\":\\"\\",\\"diet\\":\\"\\",\\"inv\\":\\"\\",\\"special\\":\\"\\",\\"why\\":\\"short justification, including allergy and interaction checks\\"}");
+    let filled=0;["nbm","fluids","abx","analgesia","drain","mobil","diet","inv","special"].forEach(k=>{const t=$('#f [name="'+k+'"]');if(t&&j[k]&&!t.value.trim()){t.value=j[k];filled++}});
+    $("#aiw").innerHTML='<div class="note" style="margin-top:10px"><h5>AI suggestion</h5><div>'+esc(j.why||"")+'</div><div class="m">Filled '+filled+' empty box(es). Check doses and allergies, edit, then save.</div></div>'}catch(e){toast(e.message)}$("#ai").disabled=false})}
  else if(OTAB==="obs"){const L=(o.obs||[]).slice().reverse();pane.innerHTML='<div class="grid2" style="grid-template-columns:minmax(0,.8fr) minmax(0,1.5fr)"><div class="panel"><h3>Record observation</h3><div class="pb" id="f"><div class="fr">'+[["pulse","Pulse"],["bp","BP"],["spo2","SpO₂ %"],["rr","Resp. rate"],["pain","Pain 0–10"],["sedation","Sedation score"],["drain","Drain output ml"],["urine","Urine output ml"]].map(([k,l])=>fld(k,l)).join("")+'</div>'+fld("note","Note")+'<div class="acts"><button class="btn p" id="sv">Save</button></div></div></div>'+
   panel("Observations",["Time","Pulse","BP","SpO₂","RR","Pain","Drain","Urine","Note","By"],L.map(x=>'<tr><td>'+tm(x.at)+'</td>'+["pulse","bp","spo2","rr","pain","drain","urine","note"].map(k=>'<td style="'+(hi(k,x[k])?"color:var(--red);font-weight:700":"")+'">'+esc(x[k]||"")+'</td>').join("")+'<td>'+esc(x.by)+'</td></tr>'),"No observations yet")+'</div>';
   $("#sv").onclick=()=>{const f=readForm($("#f"));if(!Object.values(f).some(Boolean))return toast("Enter at least one value");otSave({obs:f},"Observation saved")}}
@@ -3605,8 +3821,9 @@ async function pageFollowups(){
  const t=today(),r=await api("/api/followups",{from:new Date(new Date(t+"T00:00:00Z").getTime()-60*864e5).toISOString().slice(0,10),to:new Date(new Date(t+"T00:00:00Z").getTime()+7*864e5).toISOString().slice(0,10)});
  const L=r.followups.filter(f=>!["came","booked","not-coming"].includes(f.follow?.status));
  $("#app").innerHTML=shell("Follow-ups");$("#mb").innerHTML=tiles([["Overdue",L.filter(f=>f.review<t).length,"t5"],["Due today",L.filter(f=>f.review===t).length,"t2"],["Next 7 days",L.filter(f=>f.review>t).length,"t4"]])+
- '<div class="tbl-wrap"><table><thead><tr><th>Review</th><th>Patient</th><th>Diagnosis</th><th>Note</th><th>Status</th><th></th></tr></thead><tbody>'+(L.map(f=>'<tr data-id="'+f.visitId+'"><td style="'+(f.review<t?"color:var(--red);font-weight:700":"")+'">'+dt(f.review)+'</td><td>'+esc(f.patient?.name)+'<br><small>'+esc(f.patient?.id||"")+' '+esc(f.patient?.phone||"")+'</small></td><td>'+esc(f.dx)+'</td><td>'+esc(f.reviewNote||"")+'</td><td><span class="pill amb">'+esc(f.follow?.status||"due")+'</span></td><td style="white-space:nowrap"><button class="btn p" data-wa>WhatsApp reminder</button> <select data-st class="chip"><option value="">Mark…</option><option value="called">Called</option><option value="no-answer">No answer</option><option value="booked">Booked</option><option value="not-coming">Not coming</option></select></td></tr>').join("")||'<tr><td colspan="6" class="empty">No reviews due.</td></tr>')+'</tbody></table></div>';
+ '<div class="tbl-wrap"><table><thead><tr><th>Review</th><th>Patient</th><th>Diagnosis</th><th>Note</th><th>Status</th><th></th></tr></thead><tbody>'+(L.map(f=>'<tr data-id="'+f.visitId+'"><td style="'+(f.review<t?"color:var(--red);font-weight:700":"")+'">'+dt(f.review)+'</td><td>'+esc(f.patient?.name)+'<br><small>'+esc(f.patient?.id||"")+' '+esc(f.patient?.phone||"")+'</small></td><td>'+esc(f.dx)+'</td><td>'+esc(f.reviewNote||"")+'</td><td><span class="pill amb">'+esc(f.follow?.status||"due")+'</span>'+(f.follow?.note?'<br><small>'+esc(f.follow.note)+'</small>':"")+'</td><td style="white-space:nowrap"><button class="btn p" data-call>Call now</button> <button class="btn" data-wa>WhatsApp reminder</button> <select data-st class="chip"><option value="">Mark…</option><option value="called">Called</option><option value="no-answer">No answer</option><option value="booked">Booked</option><option value="not-coming">Not coming</option></select></td></tr>').join("")||'<tr><td colspan="6" class="empty">No reviews due.</td></tr>')+'</tbody></table></div>';
  $$("[data-wa]").forEach(b=>b.onclick=()=>{const f=L.find(x=>x.visitId===b.closest("tr").dataset.id);waSend(f.patient?.phone,"Dear "+f.patient?.name+", this is a reminder of your review visit on "+dt(f.review)+(f.reviewNote?" ("+f.reviewNote+")":"")+". Please reply to book a time. Thank you.");api("/api/followups/update",{visitId:f.visitId,status:"called",note:"WhatsApp reminder"}).catch(()=>{})});
+ $$("[data-call]").forEach(b=>b.onclick=async()=>{b.disabled=true;try{const r=await api("/api/remind/call",{visitId:b.closest("tr").dataset.id});toast(r.via==="call"?"Reminder call placed":"WhatsApp reminder sent");pageFollowups()}catch(e){toast(e.message);b.disabled=false}});
  $$("[data-st]").forEach(s=>s.onchange=async()=>{if(!s.value)return;try{await api("/api/followups/update",{visitId:s.closest("tr").dataset.id,status:s.value});pageFollowups()}catch(e){toast(e.message)}});
 }
 
@@ -3641,9 +3858,24 @@ const _paneResults=paneResults;
 paneResults=async function(){_paneResults();const p=C.patient||C.visit.patient||{};if(!p.id)return;
  let files=[];try{files=(await api("/api/files/list",{patientId:p.id})).files}catch{}
  const box=document.createElement("div");box.className="panel";box.style.marginTop="12px";
- box.innerHTML='<h3>Report files (photos and PDFs) <small>'+files.length+'</small></h3><div class="pb"><div class="acts" style="justify-content:flex-start"><button class="btn p" id="up">Upload a report (photo or PDF)</button></div>'+files.map(f=>'<div style="display:flex;gap:10px;align-items:center"><button class="btn" data-fv="'+f.id+'">View</button>'+esc(f.name)+' · <small>'+tm(f.at)+' · '+esc(f.by)+'</small></div>').join("")+'</div>';
+ box.innerHTML='<h3>Report files (photos and PDFs) <small>'+files.length+'</small></h3><div class="pb"><div class="acts" style="justify-content:flex-start"><button class="btn p" id="up">Upload a report (photo or PDF)</button></div>'+files.map(f=>'<div style="display:flex;gap:10px;align-items:center"><button class="btn" data-fv="'+f.id+'">View</button>'+(isDoc()?'<button class="btn" data-fa="'+f.id+'">'+(f.aiAt?"AI read again":"Read with AI")+'</button>':"")+esc(f.name)+' · <small>'+tm(f.at)+' · '+esc(f.by)+'</small></div>').join("")+'</div>';
  $("#pane").appendChild(box);$$("[data-fv]",box).forEach(b=>b.onclick=()=>viewFile(b.dataset.fv));
+ $$("[data-fa]",box).forEach(b=>b.onclick=()=>aiReadReport(b.dataset.fa,b));
  $("#up",box).onclick=async()=>{if(await uploadFor({patientId:p.id,visitId:C.visit.id}))chart(C.visit.id,true)}};
+
+// AI reads a report photo or PDF; the doctor checks it against the original.
+async function aiReadReport(id,btn){const v=C.visit||{},cs=v.caseSheet||{};btn.disabled=true;btn.textContent="Reading…";
+ const ctx=[(v.patient?.age||"")+" y "+(v.patient?.sex||""),(cs.chiefComplaints||[]).map(c=>c.complaint+" "+(c.duration||"")).join("; "),cs.hpi||"",v.rx?.dx||v.work?.provisional||""].filter(Boolean).join("\\n");
+ try{const r=await api("/api/ai/report",{fileId:id,context:ctx});const j=r.read||{};
+  const fl=(f)=>f==="critical"||f==="high"||f==="low"||f==="abnormal";
+  modal('<div class="rep"><h2>AI reading of the report</h2><p><small>Check every value against the original report before using it.</small></p><p><b>'+esc(j.reportType||"Report")+'</b> '+esc(j.reportDate||"")+(j.patientNameOnReport?' · name on report: '+esc(j.patientNameOnReport):"")+'</p>'+
+   ((j.findings||[]).length?'<table><thead><tr><th>Test</th><th>Value</th><th>Range</th><th>Flag</th></tr></thead><tbody>'+j.findings.map(f=>'<tr><td>'+esc(f.test)+'</td><td style="'+(fl(f.flag)?"color:var(--red);font-weight:700":"")+'">'+esc(f.value)+' '+esc(f.unit||"")+'</td><td>'+esc(f.range||"")+'</td><td>'+esc(f.flag||"")+'</td></tr>').join("")+'</tbody></table>':"")+
+   (j.imagingFindings?'<h4>Findings</h4><div style="white-space:pre-wrap">'+esc(j.imagingFindings)+'</div>':"")+(j.impression?'<h4>Impression</h4><div>'+esc(j.impression)+'</div>':"")+
+   ((j.critical||[]).filter(Boolean).length?'<h4 style="color:var(--red)">Critical</h4><ul>'+j.critical.filter(Boolean).map(x=>'<li>'+esc(x)+'</li>').join("")+'</ul>':"")+
+   (j.suggestedDiagnosis?'<h4>Suggested diagnosis</h4><div>'+esc(j.suggestedDiagnosis)+'</div>':"")+
+   ((j.furtherTests||[]).length?'<h4>Further tests</h4><ul>'+j.furtherTests.map(t=>'<li><b>'+esc(t.name)+'</b> · '+esc(t.reason||"")+'</li>').join("")+'</ul>':"")+
+   (j.unreadable?'<p style="color:var(--red)">Not readable: '+esc(j.unreadable)+'</p>':"")+'</div>');
+  btn.textContent="AI read again"}catch(e){toast(e.message);btn.textContent="Read with AI"}btn.disabled=false}
 
 // ---------- routing ----------
 route=async function(){
