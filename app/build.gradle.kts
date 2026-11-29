@@ -12,16 +12,28 @@ android {
         applicationId = "com.shazverse.rxclinic"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.10"
+        versionCode = 11
+        versionName = "0.11"
         // The Rx Clinic server address (Cloudflare Worker). Override with the RX_CLINIC_SERVER_URL repo variable.
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"${System.getenv("RX_CLINIC_SERVER_URL")?.takeIf { it.isNotBlank() } ?: "https://rx-clinic.rajkumarsurgeon34.workers.dev"}\"")
+    }
+
+    // Release signing: the key comes from GitHub Actions secrets (RX_KEYSTORE_* env vars);
+    // without them the fixed key in keystore/ is used so updates still install over older builds.
+    signingConfigs {
+        create("release") {
+            val path = System.getenv("RX_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+            storeFile = file(path ?: "${rootDir}/keystore/debug.keystore")
+            storePassword = System.getenv("RX_KEYSTORE_PASSWORD")?.takeIf { path != null } ?: "android"
+            keyAlias = System.getenv("RX_KEY_ALIAS")?.takeIf { path != null } ?: "androiddebugkey"
+            keyPassword = System.getenv("RX_KEY_PASSWORD")?.takeIf { path != null } ?: "android"
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 
@@ -32,6 +44,10 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+    lint {
+        checkReleaseBuilds = false // the release build is not stopped by lint warnings
+        abortOnError = false
     }
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"

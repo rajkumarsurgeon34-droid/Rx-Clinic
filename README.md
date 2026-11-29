@@ -55,7 +55,8 @@ Optional secrets (same place):
 `LIVEKIT_URL` and `LIVEKIT_API_KEY` are already set in `wrangler.toml` (at the top of the repo) (same LiveKit project as SRK Meet).
 
 ### 3. The APK
-GitHub Actions builds `Rx-Clinic.apk` on every push. Download it from **Releases**.
+Every push to `main` that changes the app builds a **signed release** `Rx-Clinic.apk`; download it from **Releases** (or Actions → Build APK → Run workflow). Pull requests only check that the app compiles.
+To sign with your own private key instead of the fixed key in `keystore/` (which is public), add the repository secrets `RX_KEYSTORE_BASE64`, `RX_KEYSTORE_PASSWORD`, `RX_KEY_ALIAS` and `RX_KEY_PASSWORD`. Changing the key means uninstalling the old app once.
 If your worker address is not `https://rx-clinic.rajkumarsurgeon34.workers.dev`, either add a repository variable `RX_CLINIC_SERVER_URL`, or change it in the app under ⚙️ Settings.
 
 ## Logins
@@ -74,10 +75,6 @@ Five wrong passwords lock a login for 15 minutes. The old PIN sign-in (app 0.5) 
 - Check-in links the visit to their ID automatically (same name + mobile), or makes a new ID for a first visit.
 - Aadhaar is checked (Verhoeff checksum) and never stored in full: only a keyed hash for lookup and the last 4 digits.
 - Family members can share one mobile number; each gets their own Patient ID.
-
-## Building the APK
-
-Pushes only check that the code compiles. To make the APK: GitHub → Actions → Build APK → Run workflow.
 
 ## Privacy
 
