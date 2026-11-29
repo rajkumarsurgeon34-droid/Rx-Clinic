@@ -132,6 +132,7 @@ fun StaffLogin(vm: CallViewModel, role: String, onBack: (() -> Unit)?, onIn: (St
                 vm.prefs.staffQual = s.qual; vm.prefs.staffReg = s.reg
                 vm.prefs.clinicJson = s.clinic.toString()
                 runCatching { Api(vm.prefs.serverUrl).call("/api/plan", JSONObject().put("session", s.token)).optJSONObject("plan") }.getOrNull()?.let { vm.prefs.planJson = it.toString() }
+                vm.prefs.mustChange = s.mustChange
                 if (s.mustChange) mustChange = s.role else onIn(s.role)
             } catch (e: Exception) { err = e.message } finally { busy = false }
         }
@@ -315,7 +316,7 @@ internal fun ChangePasswordDialog(vm: CallViewModel, knownOld: String? = null, f
                         val session = if (patient) vm.prefs.patientSession else vm.prefs.staffRole?.let { vm.prefs.session(it) }
                         val token = Api(vm.prefs.serverUrl).changePassword(session.orEmpty(), knownOld ?: old, new1)
                         if (patient) vm.prefs.savePatient(token, vm.prefs.patientId, vm.prefs.patientName)
-                        else vm.prefs.staffRole?.let { vm.prefs.saveSession(it, token) }
+                        else { vm.prefs.staffRole?.let { vm.prefs.saveSession(it, token) }; vm.prefs.mustChange = false }
                         Toast.makeText(context, "Password changed", Toast.LENGTH_SHORT).show()
                         onDone(true)
                     } catch (e: Exception) { err = e.message }

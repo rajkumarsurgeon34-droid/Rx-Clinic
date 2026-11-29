@@ -14,8 +14,7 @@
 //   CLINIC_TZ_MINUTES   optional, clinic time zone offset, default 330 (India)
 
 const enc = new TextEncoder();
-const DEFAULT_PINS = { doctor: "1001", staff: "2002", pharmacy: "3003", lab: "4004", diagnostics: "5005", billing: "6006", admin: "9009" };
-const STAFF_ROLES = Object.keys(DEFAULT_PINS);
+const STAFF_ROLES = ["doctor", "staff", "pharmacy", "lab", "diagnostics", "billing", "admin"];
 const DEFAULT_CLINIC = { name: "Rx Clinic", doctor: "Dr. M. Rajkumar", qual: "MBBS, DNB General Surgery" };
 const SESSIONS = [["09:00", "13:00"], ["17:00", "20:00"]];
 const SLOT_MIN = 15;
@@ -189,6 +188,15 @@ async function noteFail(env, key) {
   if (f.n >= 5) f.n = 0;
   await putDoc(env, "loginfail", key, f);
 }
+/** Per-IP limit for endpoints that work without signing in: at most [max] calls in [minutes]. */
+async function rateLimit(env, request, name, max, minutes) {
+  const ip = request.headers.get("cf-connecting-ip") || "local";
+  const key = `${name}:${ip}`;
+  const rl = (await getDoc(env, "ratelimit", key)) || { n: 0, since: Date.now() };
+  if (Date.now() - rl.since > minutes * 60000) { rl.n = 0; rl.since = Date.now(); }
+  if (++rl.n > max) throw new HttpError(429, "Too many requests. Please wait a few minutes and try again.");
+  await putDoc(env, "ratelimit", key, rl);
+}
 async function clearFail(env, key) { await (await db(env)).prepare("DELETE FROM docs WHERE coll = 'loginfail' AND id = ?").bind(key).run(); }
 
 async function makeSession(env, role, uid = "pin", ver = 0, hours = 12) {
@@ -204,10 +212,7 @@ async function readSession(env, session) {
   if (Number(exp) < now()) throw new HttpError(401, "Sign in again: your session expired");
   const expected = b64url(await hmac(secret(env), `session:${role}.${uid}.${ver}.${exp}`)).slice(0, 32);
   if (!safeEqual(expected, sig)) throw new HttpError(401, "Sign in again");
-  if (uid === "pin") { // old PIN sign-in (app 0.5), allowed only until the admin sets up accounts
-    if (await accountsReady(env)) throw new HttpError(401, "Sign in again with your username and password");
-    return { role, uid, user: { name: role === "doctor" || role === "admin" ? (await clinicInfo(env)).doctor : role, role } };
-  }
+  if (uid === "pin") throw new HttpError(401, "Sign in again with your username and password"); // old PIN sessions no longer work
   const user = await getDoc(env, role === "patient" ? "patients" : "users", uid);
   if (!user || user.active === false || String(user.ver || 0) !== String(ver)) throw new HttpError(401, "Sign in again");
   if (role !== "patient" && user.role !== role) throw new HttpError(401, "Sign in again");
@@ -217,6 +222,7 @@ async function readSession(env, session) {
 async function requireUser(env, session, roles) {
   const s = await readSession(env, session);
   if (s.role === "patient" || !(roles.includes(s.role) || s.role === "admin")) throw new HttpError(403, "Your login can't open this section");
+  if (s.user.mustChange) throw new HttpError(403, "Set your own password first: sign out and sign in again.");
   return s;
 }
 async function requireStaff(env, session, roles) { return (await requireUser(env, session, roles)).role; }
@@ -748,7 +754,7 @@ async function activeAdmission(env, pid) {
 /** Live inpatient account: room days, charges, department bills sent to IP, advances. */
 async function ipAccount(env, a) {
   const end = a.dischargedAt || Date.now();
-  const days = Math.max(1, Math.ceil((end - a.admittedAt) / 86400000));
+  const days = Math.max(1, Math.ceil((end - (a.wardSince || a.admittedAt)) / 86400000)); // days in the current ward
   const lines = [];
   if (a.wardRate > 0) lines.push({ desc: `${a.ward} (${days} day${days > 1 ? "s" : ""})`, qty: days, rate: a.wardRate, amount: money(days * a.wardRate), kind: "room" });
   for (const c of a.charges || []) lines.push(Object.assign({ kind: "charge" }, c));
@@ -811,6 +817,7 @@ async function handle(request, env) {
   switch (path) {
     // ----- patients -----
     case "/api/book": {
+      await rateLimit(env, request, "book", 20, 60);
       const name = clean(body.name, 60), phone = digits(body.phone), date = String(body.date || ""), time = String(body.time || "");
       const mode = body.mode === "tele" ? "tele" : "clinic";
       if (!name) throw new HttpError(400, "Enter your name");
@@ -837,6 +844,7 @@ async function handle(request, env) {
     }
 
     case "/api/appt": {
+      await rateLimit(env, request, "appt", 20, 15); // the 6-digit code can't be guessed by trying many
       const r = await D.prepare("SELECT * FROM appointments WHERE code = ? AND phone = ? ORDER BY created_at DESC LIMIT 1")
         .bind(digits(body.code, 6), digits(body.phone)).first();
       if (!r) throw new HttpError(404, "No appointment found for that code and mobile number");
@@ -846,14 +854,9 @@ async function handle(request, env) {
     // ----- staff -----
     case "/api/login": {
       // Old app (0.5) sends { role, pin }: allowed only until the admin finishes account setup.
-      if (body.pin !== undefined && !body.username) {
-        if (await accountsReady(env)) throw new HttpError(401, "PIN sign-in is off. Update the app and sign in with your username and password.");
-        const role = String(body.role || "");
-        if (!STAFF_ROLES.includes(role)) throw new HttpError(400, "Unknown role");
-        const pins = Object.assign({}, DEFAULT_PINS, await getSetting(env, "pins", {}));
-        if (!safeEqual(String(pins[role]), String(body.pin || ""))) throw new HttpError(401, "That PIN is not right");
-        return json({ session: await makeSession(env, role), role, clinic: await clinicInfo(env) });
-      }
+      // Old PIN sign-in (app 0.5) is switched off: its default PINs are public in this repository.
+      if (body.pin !== undefined && !body.username) throw new HttpError(401, "PIN sign-in is off. Update the app and sign in with your username and password.");
+      await rateLimit(env, request, "login", 30, 15);
       await ensureAdmin(env);
       const username = String(body.username || "").trim().toLowerCase();
       const lockKey = "u:" + username;
@@ -974,6 +977,7 @@ async function handle(request, env) {
 
     // ----- patient accounts -----
     case "/api/patient/register": {
+      await rateLimit(env, request, "preg", 10, 60);
       let r;
       try { r = await createPatient(env, body, "self", validPassword(body.password)); }
       catch (e) { if (e.existing) throw new HttpError(409, "This Aadhaar number is already registered. Sign in, or ask the reception to reset your password."); throw e; }
@@ -981,6 +985,7 @@ async function handle(request, env) {
     }
 
     case "/api/patient/login": {
+      await rateLimit(env, request, "plogin", 30, 15);
       const login = String(body.login || "").trim();
       const lockKey = "p:" + login.toUpperCase().replace(/\s/g, "");
       await checkLock(env, lockKey);
@@ -1105,6 +1110,7 @@ async function handle(request, env) {
         return json({ url: env.LIVEKIT_URL, token, identity, role: "host", room, title: `Teleconsult · ${a.name}` });
       }
       // Patient: waits until the doctor admits them
+      await rateLimit(env, request, "tele", 30, 15);
       const a = await D.prepare("SELECT * FROM appointments WHERE code = ? AND phone = ? AND mode = 'tele' ORDER BY created_at DESC LIMIT 1")
         .bind(digits(body.code, 6), digits(body.phone)).first();
       if (!a) throw new HttpError(404, "No teleconsult found for that code and mobile number");
@@ -1148,6 +1154,8 @@ async function handle(request, env) {
 
     // ----- patient check-in: AI interview -----
     case "/api/checkin/next": {
+      // Open to the check-in tablet without a sign-in, so limit it (each call costs AI credit).
+      if (!body.patientSession) await rateLimit(env, request, "ask", 150, 60);
       const lang = ["en", "ta", "hi"].includes(body.lang) ? body.lang : "en";
       const turns = Array.isArray(body.turns) ? body.turns.slice(-60) : [];
       const msgs = [{ role: "system", content: intakeRules(lang, clean(body.age, 3), clean(body.sex, 10)) }];
@@ -1160,6 +1168,7 @@ async function handle(request, env) {
     }
 
     case "/api/checkin/finish": {
+      if (!body.patientSession) await rateLimit(env, request, "checkin", 30, 60);
       const p = body.patient || {};
       const name = clean(p.name, 60);
       if (!name) throw new HttpError(400, "Enter the patient's name");
@@ -1173,7 +1182,7 @@ async function handle(request, env) {
       // Link the visit to a Patient ID: the signed-in patient, a Patient ID with its mobile number,
       // the same name and mobile seen before, or a new registration.
       const phone = digits(p.phone);
-      let pid = null, newPatient = false;
+      let pid = null, newPatient = false, hideId = false;
       if (body.patientSession) pid = (await requirePatient(env, body.patientSession)).uid;
       if (!pid && p.id) {
         const known = await getDoc(env, "patients", String(p.id).toUpperCase().trim());
@@ -1185,7 +1194,7 @@ async function handle(request, env) {
       }
       if (!pid) {
         try { pid = (await createPatient(env, { name, age: p.age, sex: p.sex, phone, aadhaar: p.aadhaar }, "check-in", "")).id; newPatient = true; }
-        catch (e) { if (e.existing) pid = e.existing; /* otherwise check in without an ID */ }
+        catch (e) { if (e.existing) { pid = e.existing; hideId = true; } /* otherwise check in without an ID */ }
       }
       const id = crypto.randomUUID();
       const visit = {
@@ -1193,7 +1202,8 @@ async function handle(request, env) {
         urgent: !!body.urgent, status: "waiting", token, date, createdAt: Date.now(), work: null, rx: null,
       };
       await putDoc(env, "visits", id, visit);
-      return json({ id, token, patientId: pid || "", newPatient });
+      // An Aadhaar match is linked for the doctor, but the Patient ID is not shown to an unsigned caller.
+      return json({ id, token, patientId: hideId ? "" : pid || "", newPatient });
     }
 
     // ----- doctor: OPD visits -----
@@ -1666,6 +1676,7 @@ async function handle(request, env) {
 
     case "/api/files/get": {
       const s2 = await readSession(env, body.session);
+      if (s2.role !== "patient") await requireUser(env, body.session, ["doctor", "staff", "lab", "diagnostics"]);
       const f = await getDoc(env, "files", String(body.id || ""));
       if (!f) throw new HttpError(404, "File not found");
       if (s2.role === "patient" && f.patientId !== s2.uid) throw new HttpError(403, "Not your file");
@@ -2392,7 +2403,7 @@ async function handle(request, env) {
           // Bill the days so far at the old rate, then continue at the new one.
           const acc = await ipAccount(env, a);
           if (a.wardRate > 0) a.charges.push({ id: randomFrom("abcdefghijkmnpqrstuvwxyz23456789", 8), desc: `${a.ward} (${acc.days} day${acc.days > 1 ? "s" : ""}, before transfer)`, qty: acc.days, rate: a.wardRate, amount: money(acc.days * a.wardRate), date: clinicNow(env).date, by });
-          a.ward = w.name; a.wardRate = w.price; a.admittedAt = Date.now();
+          a.ward = w.name; a.wardRate = w.price; a.wardSince = Date.now(); // admission date stays as it was
           a.transfers = (a.transfers || []).concat([{ to: w.name, at: Date.now(), by }]);
         }
       }
@@ -2443,9 +2454,15 @@ async function handle(request, env) {
   return json({ error: "Not found" }, 404);
 }
 
+const SEC_HEADERS = { "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Strict-Transport-Security": "max-age=31536000" };
+
 export default {
   async fetch(request, env) {
-    try { return await handle(request, env); }
+    try {
+      const res = await handle(request, env);
+      if ((res.headers.get("content-type") || "").startsWith("text/html")) for (const [k, v] of Object.entries(SEC_HEADERS)) res.headers.set(k, v);
+      return res;
+    }
     catch (e) { return json({ error: e.message || "Server error" }, e.status || 500); }
   },
 };
@@ -2571,11 +2588,21 @@ fetch("/api/license").then(r=>r.json()).then(l=>{
 $("forgot").onclick=async(e)=>{e.preventDefault();const c=prompt("Reset code (the ADMIN_RESET_CODE secret you set in Cloudflare):");if(!c)return;const p=prompt("New admin password (at least 8 characters):");if(!p)return;
  try{const r=await fetch("/api/admin/recover",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({code:c,password:p})});const j=await r.json();if(!r.ok)throw new Error(j.error||"Couldn\x27t reset");$("u").value=j.username;$("p").value="";$("err").textContent="Admin password changed. Sign in as "+j.username+" with the new password."}catch(err){$("err").textContent=err.message}};
 $("new").onclick=()=>{try{["rx_session","rx_role"].forEach(k=>{localStorage.removeItem(k);sessionStorage.removeItem(k)})}catch{};$("p").value="";$("err").textContent="Started a new session. Sign in again.";$("u").focus()};
+let MUST=null;
+// First sign-in: the starting password must be replaced before the HMIS opens.
+function askNewPassword(j,oldPw){MUST={j,oldPw};const box=document.createElement("div");box.innerHTML='<p style="margin:6px 0">First sign-in: choose your own password (at least 6 characters).</p><input id="n1" type="password" placeholder="New password" autocomplete="new-password" style="width:100%;margin:4px 0;padding:10px"><input id="n2" type="password" placeholder="New password again" autocomplete="new-password" style="width:100%;margin:4px 0;padding:10px">';
+ $("err").before(box);$("go").firstChild.textContent="Save password ";$("n1").focus()}
+async function saveNewPassword(){const a=$("n1").value,b=$("n2").value;if(a.length<6)throw new Error("Password must be at least 6 characters");if(a!==b)throw new Error("The two passwords don\x27t match");
+ const r=await fetch("/api/me/password",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({session:MUST.j.session,old:MUST.oldPw,password:a})});const k=await r.json();if(!r.ok)throw new Error(k.error||"Couldn\x27t save the password");
+ const s=store();s.setItem("rx_session",k.session);s.setItem("rx_role",MUST.j.role);s.setItem("rx_name",(MUST.j.user&&MUST.j.user.name)||"");s.removeItem("rx_must");location.href=dest(MUST.j.role)}
 $("f").onsubmit=async(e)=>{e.preventDefault();$("err").textContent="";$("go").disabled=true;
+ if(MUST){try{await saveNewPassword()}catch(err){$("err").textContent=err.message}finally{$("go").disabled=false}return}
  try{const r=await fetch("/api/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({username:$("u").value.trim().toLowerCase(),password:$("p").value})});
  const j=await r.json();if(!r.ok)throw new Error(j.error||"Couldn't sign in");
  try{localStorage.setItem("rx_remember",$("rem").checked?"1":"0");if($("rem").checked)localStorage.setItem("rx_user",$("u").value.trim().toLowerCase());else localStorage.removeItem("rx_user");
- const s=store();s.setItem("rx_session",j.session);s.setItem("rx_role",j.role);s.setItem("rx_name",(j.user&&j.user.name)||"");if(j.user&&j.user.mustChange)s.setItem("rx_must","1");else s.removeItem("rx_must")}catch{}
+}catch{}
+ if(j.user&&j.user.mustChange){askNewPassword(j,$("p").value);return}
+ try{const s=store();s.setItem("rx_session",j.session);s.setItem("rx_role",j.role);s.setItem("rx_name",(j.user&&j.user.name)||"");s.removeItem("rx_must")}catch{}
  location.href=dest(j.role)}catch(err){$("err").textContent=err.message}finally{$("go").disabled=false}};
 </script></body></html>`;
 }
@@ -2923,7 +2950,7 @@ async function api(p,b={}){const r=await fetch(p,{method:"POST",headers:{"conten
  if(r.status===401){try{store.removeItem("rx_session")}catch{};location.replace("/login?next=/hmis");throw new Error("Signed out")}if(!r.ok)throw new Error(j.error||"Something went wrong");return j}
 $("#out").onclick=()=>{try{["rx_session","rx_role","rx_name"].forEach(k=>{localStorage.removeItem(k);sessionStorage.removeItem(k)})}catch{};location.replace("/login")};
 $("#home").onclick=()=>{location.hash="";route()};
-const ROLE={doctor:"Doctor",staff:"Nursing",billing:"Billing",admin:"Admin"};
+const ROLE={doctor:"Doctor",staff:"Nursing",billing:"Billing",admin:"Admin",pharmacy:"Pharmacy",lab:"Lab",diagnostics:"Diagnostics"};
 const IC={cal:'<path d="M3 5h18v16H3zM3 10h18M8 3v4M16 3v4"/>',op:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6M18 8v6M15 11h6"/>',ip:'<path d="M3 18V6M3 14h18v4M21 14v-3a3 3 0 0 0-3-3h-7v6"/><circle cx="7" cy="10" r="2"/>',inv:'<path d="M9 3h6M10 3v6L4.5 18.5A2 2 0 0 0 6.2 21h11.6a2 2 0 0 0 1.7-2.5L14 9V3"/>',sx:'<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M8.1 8.1 20 20M8.1 15.9 20 4"/>',
  asmt:'<path d="M9 3h6v3H9zM6 5h3M15 5h3v16H6V5"/><path d="M9 12h6M9 16h4"/>',home:'<path d="m3 11 9-7 9 7M5 10v10h14V10"/>',hist:'<path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 3"/>',mon:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',res:'<path d="M4 20V4M4 20h16M8 16v-5M12 16V8M16 16v-8"/>',ord:'<path d="M6 6h15l-2 9H8L6 3H3"/><circle cx="9" cy="20" r="1.5"/><circle cx="18" cy="20" r="1.5"/>',med:'<rect x="3" y="9" width="18" height="6" rx="3" transform="rotate(-45 12 12)"/>',req:'<path d="M4 12h12M12 6l6 6-6 6M20 4v16"/>'};
 const ic=(k,c="currentColor")=>'<svg viewBox="0 0 24 24" fill="none" stroke="'+c+'" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'+IC[k]+'</svg>';

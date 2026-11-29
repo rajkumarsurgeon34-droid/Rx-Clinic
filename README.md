@@ -58,7 +58,7 @@ If your worker address is not `https://rx-clinic.rajkumarsurgeon34.workers.dev`,
 2. Admin → Staff logins → Add login: name, username, role (Doctor, Nursing staff, Pharmacy, Lab, Diagnostics, Admin), starting password. Doctors also get qualification and registration number for prescriptions.
 3. Each person signs in and sets their own password. The admin can reset a password or disable a login; that signs the person out everywhere.
 
-Five wrong passwords lock a login for 15 minutes. Old PIN sign-in (app 0.5) works only until the admin sets up the new password.
+Five wrong passwords lock a login for 15 minutes. The old PIN sign-in (app 0.5) is switched off. A new login can do nothing until its owner sets their own password (in the app and on the website).
 
 **Patients** get a Patient ID (RX100001, RX100002, …) linked to their mobile number and/or Aadhaar:
 - Register themselves in the app (Patient → Register / sign in) and sign in with Patient ID, mobile or Aadhaar plus password.

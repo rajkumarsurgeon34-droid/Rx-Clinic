@@ -44,6 +44,11 @@ class Prefs(context: Context) {
             else { putString("staff_session", token); putString("staff_role", role) }
         }.apply()
 
+    /** True from a first sign-in until the person sets their own password (the session is not usable before that). */
+    var mustChange: Boolean
+        get() = sp.getBoolean("must_change", false)
+        set(v) = sp.edit().putBoolean("must_change", v).apply()
+
     /** Signed-in doctor's qualification and registration number, for prescriptions and certificates. */
     var staffQual: String
         get() = sp.getString("staff_qual", "") ?: ""
