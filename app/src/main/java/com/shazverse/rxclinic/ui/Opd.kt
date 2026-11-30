@@ -70,7 +70,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shazverse.rxclinic.Api
 import com.shazverse.rxclinic.call.CallViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
@@ -345,6 +349,27 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
         return sb.toString()
     }
 
+    // A report photo or PDF: uploaded to the patient's record, then read by the AI into the results box.
+    val pickReport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy["read"] = true; errs.remove("read")
+        scope.launch {
+            try {
+                val (type, b64) = withContext(Dispatchers.IO) { readForUpload(context, uri) }
+                val pid = visit?.obj("patient").str("id")
+                val up = api.call("/api/files/upload", JSONObject().put("session", session).put("data", b64).put("type", type)
+                    .put("name", if (type == "application/pdf") "Report.pdf" else "Report photo").put("patientId", pid).put("visitId", visitId))
+                val r = api.call("/api/ai/report", JSONObject().put("session", session).put("fileId", up.str("id")).put("context", caseText(false)))
+                val line = r.str("text")
+                if (line.isNotBlank()) resultsText = if (resultsText.isBlank()) line else resultsText.trimEnd() + "\n" + line
+                val crit = r.obj("read")?.strs("critical")?.filter { it.isNotBlank() }.orEmpty()
+                Toast.makeText(context, if (crit.isNotEmpty()) "Critical: " + crit.joinToString("; ") else "Report read. Check the values against the original.", Toast.LENGTH_LONG).show()
+                save(quiet = true)
+            } catch (e: Exception) { errs["read"] = e.message ?: "Couldn't read the report" }
+            finally { busy["read"] = false }
+        }
+    }
+
     Column(Modifier.fillMaxSize().imePadding()) {
         TopBar(visit?.obj("patient").str("name").ifBlank { "Case sheet" }, onBack) {
             TextButton(onClick = { save() }) { Text("Save") }
@@ -517,6 +542,8 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
                         }
                     }
                     OutlinedTextField(resultsText, { resultsText = it }, label = { Text("Type the results (e.g. Hb 12.1, TC 14,800, USG: …)") }, minLines = 3, modifier = Modifier.fillMaxWidth())
+                    AiButton("Read a report photo or PDF", busy["read"] == true) { pickReport.launch(arrayOf("image/*", "application/pdf")) }
+                    errs["read"]?.let { ErrorText(it) }
                     AiButton("Analyse results", busy["analyse"] == true) {
                         if (resultsText.isBlank()) { errs["analyse"] = "Type the results first." }
                         else runAi("analyse", {
@@ -799,4 +826,27 @@ internal fun VisitSummaryCard(h: JSONObject) {
             Text("${o.str("test")}: " + o.str("impression").ifBlank { o.str("result") }, color = Ui.Text, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
         }
     }
+}
+
+
+/** Reads a picked report for upload: PDFs as they are (up to 5 MB), photos shrunk to 2000 px JPEG. Returns (type, base64). */
+internal fun readForUpload(ctx: android.content.Context, uri: android.net.Uri): Pair<String, String> {
+    val cr = ctx.contentResolver
+    val type = cr.getType(uri).orEmpty()
+    if (type == "application/pdf") {
+        val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("Couldn't open the file")
+        if (bytes.size > 5_000_000) throw IllegalStateException("The PDF is larger than 5 MB")
+        return type to android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+    }
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    cr.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 2000) sample *= 2
+    val bmp = cr.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }) }
+        ?: throw IllegalStateException("Only photos (JPG, PNG) and PDF files")
+    val scale = minOf(1f, 2000f / maxOf(bmp.width, bmp.height))
+    val out = if (scale < 1f) android.graphics.Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
+    val buf = java.io.ByteArrayOutputStream()
+    out.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, buf)
+    return "image/jpeg" to android.util.Base64.encodeToString(buf.toByteArray(), android.util.Base64.NO_WRAP)
 }

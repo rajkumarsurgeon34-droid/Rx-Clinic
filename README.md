@@ -10,7 +10,10 @@ Video calls are built in, using the same engine as **SRK Meet** (LiveKit): the d
 - **Patient booking:** book a clinic visit or a video teleconsult (15-minute slots, next 7 days), keep a list of bookings on the phone, and **Join video call** at the booked time.
 - **Doctor OPD:** the day's checked-in patients; case sheet with history, vitals and examination; AI-suggested investigations, differential and provisional diagnosis; AI analysis of typed results; AI treatment suggestions (surgical plan, medicines, advice, referrals, review date); an editable prescription that can be saved and shared.
 - **Doctor appointments:** **Start video call** for teleconsults, admit the patient from the waiting room, and mark visits arrived, completed, no-show or cancelled.
-- Nursing staff, pharmacy and lab sign-ins are listed and come in the next stage.
+- **AI reads reports:** the doctor picks a report photo or PDF (app: case sheet → Investigation results; HMIS: Results → Read with AI). It is saved to the patient's record and the AI (OpenAI) copies the values, flags abnormal and critical ones, and suggests a diagnosis and further tests. Always check against the original.
+- **Voice check-in in six languages:** English, Tamil, Hindi, Telugu, Kannada, Malayalam. Questions are read aloud and the patient can tap the mic to speak the answer.
+- **Post-op orders with AI:** in the theatre record, *Suggest with AI* fills fluids, antibiotics, analgesia, drains, mobilisation, diet and investigations from the operation notes and allergy, for the surgeon to edit.
+- **Plans:** Bronze, Silver, Gold, Platinum at ₹1,000 per doctor login per month (GST extra).
 
 ## How it fits together
 
@@ -43,6 +46,11 @@ Add two repository secrets once: `CLOUDFLARE_API_TOKEN` (D1: Edit + Workers R2 S
    - `LIVEKIT_API_SECRET`: the same LiveKit API secret SRK Meet uses
    - `ANTHROPIC_API_KEY`: your Claude API key (for the AI features), **or** `OPENAI_API_KEY` for OpenAI. If both are set, Claude is used.
 3. Open `https://rx-clinic.<your-subdomain>.workers.dev`. You should see `"database": true, "video": true`.
+
+Optional secrets (same place):
+   - `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM`: automatic **review reminder calls**. Every day at 10 am the patients whose review is tomorrow get a phone call in their language (English, Tamil, Hindi, Telugu, Kannada, Malayalam): press 1 = coming, 2 = need another date (goes to the call-back list), 3 = repeat. Staff can also press **Call now** on the Follow-ups page. Without Twilio, a WhatsApp reminder is sent if `WHATSAPP_TOKEN` and `WHATSAPP_PHONE_ID` are set. The admin can switch this off in the app (Admin).
+   - `OWNER_CODE`: ShazVerse's code. When set, changing the clinic's plan or licence date needs it, so a clinic can't upgrade itself.
+   - `PUBLIC_URL`: only if the worker address is not `https://rx-clinic.rajkumarsurgeon34.workers.dev` (used for the call webhooks).
 
 `LIVEKIT_URL` and `LIVEKIT_API_KEY` are already set in `wrangler.toml` (at the top of the repo) (same LiveKit project as SRK Meet).
 
