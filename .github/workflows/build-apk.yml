@@ -1,6 +1,12 @@
 name: Build APK
-# On every push: only checks that the app code compiles (no APK).
-# To make the APK: Actions → Build APK → Run workflow.
+# Pull requests: check that the app compiles.
+# Push to main (app code changed) or Actions → Build APK → Run workflow: signed release APK on the Releases page.
+#
+# Signing key (optional, recommended): add repository secrets
+#   RX_KEYSTORE_BASE64   the release keystore (.jks) as base64
+#   RX_KEYSTORE_PASSWORD, RX_KEY_ALIAS, RX_KEY_PASSWORD
+# Without them the fixed key in keystore/ is used (it is public, so switch when you can;
+# changing the key means uninstalling the old app once).
 
 on:
   push:
@@ -10,6 +16,7 @@ on:
       - "wrangler.toml"
       - "package.json"
       - "README.md"
+      - ".github/workflows/backup-db.yml"
   pull_request:
     paths-ignore:
       - "server/**"
@@ -21,9 +28,15 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      RELEASE: ${{ github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -53,39 +66,52 @@ jobs:
         with:
           gradle-version: "8.14.3"
 
-      - name: Use the fixed signing key (so updates install over old versions)
-        run: |
-          mkdir -p ~/.android
-          cp keystore/debug.keystore ~/.android/debug.keystore
-
-      - name: Build APK
+      - name: Signing key
+        if: env.RELEASE == 'true'
         env:
-          # Optional: add a repository variable RX_CLINIC_SERVER_URL so the app
-          # comes pre-filled with your Rx Clinic server address.
+          KS: ${{ secrets.RX_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.RX_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RX_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.RX_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS" ]; then
+            umask 077
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
+            { echo "RX_KEYSTORE_PATH=$RUNNER_TEMP/release.jks"; echo "RX_KEYSTORE_PASSWORD=$KS_PASS"; echo "RX_KEY_ALIAS=$KEY_ALIAS"; echo "RX_KEY_PASSWORD=$KEY_PASS"; } >> "$GITHUB_ENV"
+            echo "KEY_NOTE=Signed with the private release key." >> "$GITHUB_ENV"
+          else
+            echo "::warning::RX_KEYSTORE_BASE64 secret not set: signing with the fixed key in keystore/ (public)."
+            echo "KEY_NOTE=Signed with the fixed key (same as earlier builds, so it installs over them)." >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        env:
+          # Optional repository variable RX_CLINIC_SERVER_URL: the server address the app starts with.
           RX_CLINIC_SERVER_URL: ${{ vars.RX_CLINIC_SERVER_URL }}
         # Maven Central sometimes answers 429 (too many requests); wait and try again before failing.
         run: |
+          TASK=$([ "$RELEASE" = "true" ] && echo assembleRelease || echo assembleDebug)
           for i in 1 2 3; do
-            gradle :app:assembleDebug --stacktrace && exit 0
+            gradle ":app:$TASK" --stacktrace && exit 0
             echo "Build attempt $i failed; retrying in $((i * 60)) s"; sleep $((i * 60))
           done
           exit 1
 
-      - name: Rename APK
-        if: github.event_name == 'workflow_dispatch'
-        run: cp app/build/outputs/apk/debug/app-debug.apk Rx-Clinic.apk
-
-      - uses: actions/upload-artifact@v5
-        if: github.event_name == 'workflow_dispatch'
-        with:
-          name: Rx-Clinic.apk
-          path: Rx-Clinic.apk
+      - name: Check the signature
+        if: env.RELEASE == 'true'
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" | head -3
+          cp "$APK" Rx-Clinic.apk
 
       - name: Publish download (Releases)
-        if: github.event_name == 'workflow_dispatch'
+        if: env.RELEASE == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: Rx Clinic build ${{ github.run_number }}
-          body: Install Rx-Clinic.apk on your Android phone.
+          body: |
+            Install Rx-Clinic.apk on your Android phone (allow "install unknown apps" once).
+            ${{ env.KEY_NOTE }}
           files: Rx-Clinic.apk
+          make_latest: true
