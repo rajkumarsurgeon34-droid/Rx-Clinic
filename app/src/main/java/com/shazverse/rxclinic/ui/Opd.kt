@@ -29,6 +29,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.LocalHospital
 import androidx.compose.material.icons.filled.EventRepeat
@@ -36,6 +38,7 @@ import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.EventAvailable
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -244,6 +247,12 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
     var stockText by remember { mutableStateOf("") }
     val history = remember { mutableStateListOf<JSONObject>() }
     var letterOpen by remember { mutableStateOf(false) }
+    // Drug search (RxNorm) and allergy cross-check (RxClass), through the server
+    var drugHits by remember { mutableStateOf<JSONObject?>(null) }
+    var drugBusy by remember { mutableStateOf(false) }
+    val allergyAlerts = remember { mutableStateMapOf<String, String>() }
+    val allergyChecked = remember { mutableStateMapOf<String, Boolean>() }
+    var infoFor by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(visitId) {
         try {
@@ -287,6 +296,29 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
         val n = name.lowercase().trim()
         if (n.length < 4) return null
         return stockNames.any { val g = it.lowercase(); g.length >= 4 && (n.contains(g) || g.contains(n)) }
+    }
+
+    fun searchDrug(q: String) {
+        if (q.trim().length < 3) { drugHits = JSONObject().put("error", "Type at least 3 letters"); return }
+        drugBusy = true
+        scope.launch {
+            drugHits = try { api.call("/api/drug/lookup", JSONObject().put("session", session).put("q", q.trim())) }
+            catch (e: Exception) { JSONObject().put("error", e.message ?: "Search failed") }
+            drugBusy = false
+        }
+    }
+
+    // Each new medicine (typed, picked or from AI) is checked once against the patient's allergies
+    val rxKeys = rx.map { it.generic.lowercase().trim() }.filter { it.length >= 3 }.distinct()
+    LaunchedEffect(rxKeys) {
+        rxKeys.filter { allergyChecked[it] == null }.forEach { g ->
+            allergyChecked[g] = true
+            runCatching {
+                val r = api.call("/api/drug/info", JSONObject().put("session", session).put("visitId", visitId).put("generic", g).put("check", true))
+                val a = r.objs("alerts")
+                if (a.isNotEmpty()) allergyAlerts[g] = a.joinToString("; ") { "allergy to ${it.str("allergy")} (matches ${it.str("match")})" }
+            }
+        }
     }
 
     fun workJson(): JSONObject {
@@ -640,10 +672,28 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
                         Text("Surgical plan: $surgery", color = Ui.Teal, modifier = Modifier.weight(1f)); IconButton(onClick = { surgery = "" }) { Icon(Icons.Filled.Close, "Remove", tint = Ui.Red) }
                     }
                     if (rx.isEmpty()) Text("No medicines yet. Add from the suggestions above or type a name below.", color = Ui.Muted)
-                    rx.forEachIndexed { i, r -> RxEditor(r, inStock(r.generic), onChange = { rx[i] = it }, onDelete = { rx.removeAt(i) }) }
+                    rx.forEachIndexed { i, r ->
+                        RxEditor(r, inStock(r.generic), allergyAlerts[r.generic.lowercase().trim()],
+                            onChange = { rx[i] = it }, onDelete = { rx.removeAt(i) }, onInfo = { infoFor = r.generic })
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(newDrug, { newDrug = it }, label = { Text("Add a medicine (generic name)") }, singleLine = true, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { if (newDrug.isNotBlank()) { rx.add(RxItem(newDrug.trim())); newDrug = "" } }) { Text("Add") }
+                        OutlinedTextField(newDrug, { newDrug = it; drugHits = null }, label = { Text("Add a medicine (generic name)") }, singleLine = true, modifier = Modifier.weight(1f),
+                            keyboardOptions = KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+                            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { searchDrug(newDrug) }))
+                        IconButton(onClick = { searchDrug(newDrug) }) {
+                            if (drugBusy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) else Icon(Icons.Filled.Search, "Search strengths and forms", tint = Ui.Teal)
+                        }
+                        TextButton(onClick = { if (newDrug.isNotBlank()) { rx.add(RxItem(newDrug.trim())); newDrug = ""; drugHits = null } }) { Text("Add") }
+                    }
+                    drugHits?.let { h ->
+                        DrugHits(h,
+                            onPick = { d ->
+                                val form = d.str("form")
+                                rx.add(RxItem(d.str("generic"), form, d.str("strength"), dose = defaultDose(form)))
+                                newDrug = ""; drugHits = null
+                            },
+                            onSuggestion = { s -> newDrug = s; searchDrug(s) },
+                            onClose = { drugHits = null })
                     }
                     Label("Advice to patient")
                     advice.forEachIndexed { i, a ->
@@ -693,6 +743,101 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
         }
         LetterDialog(vm, session, v.optJSONObject("patient") ?: JSONObject(), visitId, finalDx.ifBlank { provisional }, summary, onDismiss = { letterOpen = false })
     }
+    infoFor?.let { g -> DrugInfoDialog(api, session, visitId, g, onDismiss = { infoFor = null }) }
+}
+
+@Composable
+private fun DrugHits(h: JSONObject, onPick: (JSONObject) -> Unit, onSuggestion: (String) -> Unit, onClose: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ui.TealSoft).padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val items = h.objs("items")
+            Text(
+                h.str("error").ifBlank { if (items.isEmpty()) "No match in RxNorm. Check the spelling, or tap Add to use it as typed." else "Tap to add — ${items.size} strengths and forms" },
+                color = if (h.str("error").isNotBlank()) Ui.Red else Ui.Text, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), fontSize = 14.sp,
+            )
+            IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Close results", tint = Ui.Muted) }
+        }
+        val sug = h.strs("suggestions")
+        if (h.str("matched").isNotBlank() && h.str("matched").lowercase() != h.str("query").lowercase() && h.objs("items").isNotEmpty())
+            Text("Showing results for \"${h.str("matched")}\"", color = Ui.Muted, fontSize = 13.sp)
+        if (sug.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Did you mean:", color = Ui.Muted, fontSize = 13.sp)
+            sug.forEach { s -> Choice(s, false) { onSuggestion(s) } }
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            h.objs("items").forEach { d -> Choice("+ " + d.str("label"), false) { onPick(d) } }
+        }
+        if (h.objs("items").isNotEmpty()) Text("From RxNorm (US). Indian brands and some Indian-only generics are not listed.", color = Ui.Muted, fontSize = 12.sp)
+    }
+}
+
+private fun defaultDose(form: String) = when {
+    form.startsWith("Cap") -> "1 cap"
+    form == "Syp" || form == "Susp" -> "5 ml"
+    form == "Inj" -> "1 inj"
+    form in setOf("Cream", "Oint", "Gel", "Lotion") -> "Apply thin layer"
+    form == "Eye drops" || form == "Ear drops" -> "1 drop"
+    form == "Inhaler" -> "2 puffs"
+    form == "Sachet" -> "1 sachet"
+    form == "Supp" -> "1 supp"
+    else -> "1 tab"
+}
+
+@Composable
+private fun DrugInfoDialog(api: Api, session: String, visitId: String, generic: String, onDismiss: () -> Unit) {
+    var info by remember(generic) { mutableStateOf<JSONObject?>(null) }
+    var err by remember(generic) { mutableStateOf<String?>(null) }
+    val open = remember(generic) { mutableStateMapOf<String, Boolean>() }
+    LaunchedEffect(generic) {
+        try { info = api.call("/api/drug/info", JSONObject().put("session", session).put("visitId", visitId).put("generic", generic)) }
+        catch (e: Exception) { err = e.message ?: "Couldn't load drug information" }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+        title = { Text(generic.replaceFirstChar { it.uppercase() }, fontWeight = FontWeight.SemiBold) },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val i = info
+                if (i == null) item {
+                    if (err != null) Text(err!!, color = Ui.Red) else Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Checking allergies and FDA label…", color = Ui.Muted)
+                    }
+                } else {
+                    item {
+                        val alerts = i.objs("alerts")
+                        when {
+                            alerts.isNotEmpty() -> Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Ui.Red.copy(alpha = 0.1f)).padding(10.dp)) {
+                                Text("Possible allergy", color = Ui.Red, fontWeight = FontWeight.Bold)
+                                alerts.forEach { a -> Text("Recorded allergy \"${a.str("allergy")}\" matches ${if (a.str("via") == "class") "drug class" else "ingredient"}: ${a.str("match")}", color = Ui.Red, fontSize = 14.sp) }
+                            }
+                            i.str("allergyText").isBlank() -> Text("No allergy recorded for this patient.", color = Ui.Muted, fontSize = 14.sp)
+                            else -> Text("No match with recorded allergy: ${i.str("allergyText")}", color = Ui.Green, fontSize = 14.sp)
+                        }
+                    }
+                    if (i.strs("classes").isNotEmpty()) item { Text("Class: " + i.strs("classes").joinToString("; "), color = Ui.Muted, fontSize = 13.sp) }
+                    val labels = i.objs("labels")
+                    if (labels.isEmpty()) item { Text("No US FDA label found for this name. Indian-only drugs (for example aceclofenac, nimesulide, serratiopeptidase) are not in FDA data.", color = Ui.Muted, fontSize = 14.sp) }
+                    labels.forEach { l ->
+                        if (labels.size > 1) item { Text(l.str("ingredient").uppercase(), color = Ui.Teal, fontWeight = FontWeight.Bold, fontSize = 13.sp) }
+                        items(l.objs("sections")) { sec ->
+                            val key = l.str("ingredient") + sec.str("id")
+                            val boxed = sec.str("id") == "boxed"
+                            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(if (boxed) Ui.Amber.copy(alpha = 0.12f) else Ui.CardHigh)
+                                .clickable { open[key] = !(open[key] ?: boxed) }.padding(10.dp)) {
+                                Text(sec.str("title") + if (open[key] ?: boxed) "  ▲" else "  ▼", color = if (boxed) Ui.Amber else Ui.Text, fontWeight = FontWeight.SemiBold)
+                                if (open[key] ?: boxed) Text(sec.str("text"), color = Ui.Text, fontSize = 14.sp)
+                            }
+                        }
+                    }
+                    item { Text(i.str("source").ifBlank { "US sources" } + " For the doctor to verify; not a substitute for clinical judgement.", color = Ui.Muted, fontSize = 12.sp) }
+                }
+            }
+        },
+    )
 }
 
 private fun aiDrug(m: JSONObject) = RxItem(
@@ -772,7 +917,7 @@ private fun Kv(k: String, v: String) {
 }
 
 @Composable
-private fun RxEditor(r: RxItem, inStock: Boolean?, onChange: (RxItem) -> Unit, onDelete: () -> Unit) {
+private fun RxEditor(r: RxItem, inStock: Boolean?, allergy: String?, onChange: (RxItem) -> Unit, onDelete: () -> Unit, onInfo: () -> Unit) {
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ui.CardHigh).padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -781,8 +926,10 @@ private fun RxEditor(r: RxItem, inStock: Boolean?, onChange: (RxItem) -> Unit, o
             Text(r.line(), color = Ui.Text, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
             if (inStock == true) Pill("In pharmacy", Ui.Green) else if (inStock == false) Pill("Not in pharmacy", Ui.Amber)
             if (r.fromAi) { Spacer(Modifier.width(4.dp)); Pill("AI", Ui.Ai) }
+            IconButton(onClick = onInfo) { Icon(Icons.Filled.Info, "Drug information", tint = if (allergy != null) Ui.Red else Ui.Teal) }
             IconButton(onClick = onDelete) { Icon(Icons.Filled.Close, "Delete medicine", tint = Ui.Red) }
         }
+        if (allergy != null) Text("⚠ Possible $allergy. Tap ⓘ for details.", color = Ui.Red, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             OutlinedTextField(r.form, { onChange(r.copy(form = it)) }, label = { Text("Form", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f))
             OutlinedTextField(r.generic, { onChange(r.copy(generic = it)) }, label = { Text("Generic", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(2f))
