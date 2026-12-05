@@ -9,7 +9,8 @@ workers_dev = true
 
 # Not secret: the LiveKit project address and key ID (same LiveKit project as SRK Meet).
 # Add these as Secrets in Cloudflare: LIVEKIT_API_SECRET, OPENAI_API_KEY (or ANTHROPIC_API_KEY),
-# optional: TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM (reminder calls), OWNER_CODE (locks plan changes)
+# optional: TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM (reminder calls), OWNER_CODE (locks plan changes),
+# OPENFDA_API_KEY (free at open.fda.gov; drug info works without it at 1,000 lookups a day)
 [vars]
 LIVEKIT_URL = "wss://srk-meet-6n4nciq0.livekit.cloud"
 LIVEKIT_API_KEY = "APIQnxPPJ6GZhGT"
