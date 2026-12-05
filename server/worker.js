@@ -22,6 +22,8 @@ const STATUSES = ["booked", "arrived", "in-call", "completed", "cancelled", "no-
 const ID_RE = /^[a-z0-9-]{3,64}$/;
 const ROOM_RE = /^rx-[a-z0-9]{16}$/;
 
+import { drugLookup, drugInfo, allergyCheck } from "./drugs.js";
+
 // ---------- small helpers ----------
 
 class HttpError extends Error {
@@ -2651,6 +2653,28 @@ async function handle(request, env) {
       f.aiRead = { result: sanitize(read), at: Date.now(), by: me.user.name || me.role };
       await putDoc(env, "files", id, f);
       return json({ read, text: reportLines(read) });
+    }
+
+    // ----- drug reference (RxNorm, RxClass, openFDA; see server/drugs.js) -----
+    case "/api/drug/lookup": {
+      await requireStaff(env, body.session, ["doctor", "pharmacy"]);
+      return json(await drugLookup(body.q));
+    }
+
+    case "/api/drug/info": {
+      await requireStaff(env, body.session, ["doctor", "pharmacy"]);
+      const generic = clean(body.generic, 120);
+      if (!generic) throw new HttpError(400, "Enter the medicine");
+      let allergy = clean(body.allergies, 600);
+      const vid = String(body.visitId || "");
+      if (vid) {
+        const v = await getDoc(env, "visits", vid);
+        const pid = v?.patient?.id || "";
+        const p = pid ? await getDoc(env, "patients", pid) : null;
+        allergy = [allergy, v?.caseSheet?.past?.allergies, p?.allergy].filter(Boolean).join("; ");
+      }
+      const out = body.check ? await allergyCheck(generic, allergy) : await drugInfo(env, generic, allergy);
+      return json(Object.assign({ allergyText: allergy }, out));
     }
 
     // ----- AI (OpenAI), for the doctor's tools -----
