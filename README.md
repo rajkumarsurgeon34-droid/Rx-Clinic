@@ -13,6 +13,7 @@ Video calls are built in, using the same engine as **SRK Meet** (LiveKit): the d
 - **AI reads reports:** the doctor picks a report photo or PDF (app: case sheet → Investigation results; HMIS: Results → Read with AI). It is saved to the patient's record and the AI (OpenAI) copies the values, flags abnormal and critical ones, and suggests a diagnosis and further tests. Always check against the original.
 - **Voice check-in in six languages:** English, Tamil, Hindi, Telugu, Kannada, Malayalam. Questions are read aloud and the patient can tap the mic to speak the answer.
 - **Post-op orders with AI:** in the theatre record, *Suggest with AI* fills fluids, antibiotics, analgesia, drains, mobilisation, diet and investigations from the operation notes and allergy, for the surgeon to edit.
+- **Patient-data guard (OpenMed):** before any text goes to the AI, names, places, phone, Aadhaar, Patient ID and hospital numbers are swapped for placeholders like `[NAME_1]`, and put back in the AI's answer. The [OpenMed](https://github.com/maziyarpanahi/openmed) model (≈70 MB, downloaded once) runs on the doctor's phone or computer, so the note is never sent anywhere to be checked. The server also strips phone, Aadhaar, Patient ID, e-mail and "Mr./Mrs. Name" from every AI call as a safety net. Tap 🛡️ in the HMIS top bar to see its status or switch it off. Report photos/PDFs go to the AI as images, so names printed on them are not hidden.
 - **Plans:** Bronze, Silver, Gold, Platinum at ₹1,000 per doctor login per month (GST extra).
 
 ## How it fits together
@@ -20,7 +21,8 @@ Video calls are built in, using the same engine as **SRK Meet** (LiveKit): the d
 ```
 Rx Clinic app ──(booking, sign-in, video pass)──▶ Rx Clinic server (Cloudflare Worker + D1, reports in R2)
 Rx Clinic app ◀══════════ live audio / video / chat ══════════▶ LiveKit Cloud (shared with SRK Meet)
-Rx Clinic server ──(AI prompts, next stage)──▶ OpenAI
+Rx Clinic server ──(AI prompts, identifiers removed)──▶ OpenAI / Claude
+Doctor's phone or browser: OpenMed patient-data guard (on-device) before every AI prompt
 ```
 
 ## Setup (one time)
@@ -79,3 +81,9 @@ Five wrong passwords lock a login for 15 minutes. The old PIN sign-in (app 0.5) 
 ## Privacy
 
 Patient records live in your own Cloudflare D1 database, and video goes through your own LiveKit project. Only use example patients until consent, access control and data-protection review (DPDP Act) are complete.
+
+## Patient-data guard (OpenMed)
+
+`/openmed-guard` holds the source; the built file `server/public/openmed/guard.js` is served by the worker as a static file
+(`[assets]` in `wrangler.toml`). To rebuild after changing it: `cd openmed-guard && npm install --ignore-scripts && npm run build`, then commit.
+OpenMed is Apache-2.0 (Copyright Maziyar Panahi); see `server/public/openmed/NOTICE.txt`. It is a privacy helper, not a guarantee: doctors should still avoid typing patient identifiers into free-text notes where they are not needed.

@@ -1,0 +1,11 @@
+{
+  "name": "rx-clinic-openmed-guard",
+  "private": true,
+  "type": "module",
+  "description": "Patient-data guard for Rx Clinic: OpenMed de-identification on the device before any AI call.",
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": {
+    "openmed": "4.0.0"
+  },
+  "devDependencies": { "esbuild": "^0.25.0" }
+}

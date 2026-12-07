@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Rx Clinic patient-data guard</title></head><body>
+<!-- Loaded in a hidden WebView by the Rx Clinic Android app so its native screens use the same on-device OpenMed guard. -->
+<script type="module" src="/openmed/guard.js"></script>
+<script>
+function send(id, obj) { try { RxNative.result(String(id), JSON.stringify(obj)); } catch (e) {} }
+window.rxProtect = async function (id, text, knownJson) {
+  try {
+    if (!window.RxGuard) await new Promise((r) => window.addEventListener("rxguard-ready", r, { once: true }));
+    const r = await RxGuard.protect(text, { known: JSON.parse(knownJson || "[]") });
+    send(id, { ok: true, text: r.text, map: r.map, by: r.by });
+  } catch (e) { send(id, { ok: false, error: String(e && e.message || e) }); }
+};
+window.addEventListener("rxguard-ready", () => RxGuard.warm(), { once: true });
+</script></body></html>

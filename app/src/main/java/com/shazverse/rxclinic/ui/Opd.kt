@@ -2,6 +2,8 @@
 
 package com.shazverse.rxclinic.ui
 
+import com.shazverse.rxclinic.PrivacyGuard
+
 import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.background
@@ -323,7 +325,7 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
     fun runAi(key: String, prompt: () -> String, apply: (JSONObject) -> Unit) {
         busy[key] = true; errs.remove(key)
         scope.launch {
-            try { apply(api.aiJson(session, prompt())); save(quiet = true) }
+            try { apply(api.aiJson(session, prompt(), listOf(visit?.obj("patient").str("name")))); save(quiet = true) }
             catch (e: Exception) { errs[key] = e.message ?: "The AI could not answer. Try again." }
             finally { busy[key] = false }
         }
@@ -359,7 +361,8 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
                 val pid = visit?.obj("patient").str("id")
                 val up = api.call("/api/files/upload", JSONObject().put("session", session).put("data", b64).put("type", type)
                     .put("name", if (type == "application/pdf") "Report.pdf" else "Report photo").put("patientId", pid).put("visitId", visitId))
-                val r = api.call("/api/ai/report", JSONObject().put("session", session).put("fileId", up.str("id")).put("context", caseText(false)))
+                val g = PrivacyGuard.protect(caseText(false), listOf(visit?.obj("patient").str("name")))
+                val r = PrivacyGuard.restore(api.call("/api/ai/report", JSONObject().put("session", session).put("fileId", up.str("id")).put("context", g.text)), g.map)
                 val line = r.str("text")
                 if (line.isNotBlank()) resultsText = if (resultsText.isBlank()) line else resultsText.trimEnd() + "\n" + line
                 val crit = r.obj("read")?.strs("critical")?.filter { it.isNotBlank() }.orEmpty()
@@ -404,7 +407,7 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
                             scope.launch {
                                 try {
                                     val qa = v.objs("qa").joinToString("\n") { "Q: ${it.str("q")}\nA: ${it.str("a")}" }
-                                    val sheet = api.aiJson(session, "Convert this outpatient intake interview into a structured case sheet in ENGLISH for the treating doctor. Translate faithfully; use only what the patient said; write \"Not asked\" for topics not covered and \"Nil\" for denied ones. Do not diagnose.\nPatient: ${p.str("age")} years, ${p.str("sex")}.\n$qa\nReply with ONLY this JSON: {\"chiefComplaints\":[{\"complaint\":\"\",\"duration\":\"\"}],\"hpi\":\"\",\"past\":{\"medical\":\"\",\"surgical\":\"\",\"transfusion\":\"\",\"drugs\":\"\",\"allergies\":\"\"},\"habits\":{\"smoking\":\"\",\"alcohol\":\"\",\"tobacco\":\"\",\"diet\":\"\",\"sleep\":\"\",\"appetiteBowelBladder\":\"\"},\"menstrualObstetric\":\"\",\"family\":\"\",\"redFlags\":[]}")
+                                    val sheet = api.aiJson(session, "Convert this outpatient intake interview into a structured case sheet in ENGLISH for the treating doctor. Translate faithfully; use only what the patient said; write \"Not asked\" for topics not covered and \"Nil\" for denied ones. Do not diagnose.\nPatient: ${p.str("age")} years, ${p.str("sex")}.\n$qa\nReply with ONLY this JSON: {\"chiefComplaints\":[{\"complaint\":\"\",\"duration\":\"\"}],\"hpi\":\"\",\"past\":{\"medical\":\"\",\"surgical\":\"\",\"transfusion\":\"\",\"drugs\":\"\",\"allergies\":\"\"},\"habits\":{\"smoking\":\"\",\"alcohol\":\"\",\"tobacco\":\"\",\"diet\":\"\",\"sleep\":\"\",\"appetiteBowelBladder\":\"\"},\"menstrualObstetric\":\"\",\"family\":\"\",\"redFlags\":[]}", listOf(p.str("name")))
                                     api.saveVisit(session, visitId, JSONObject().put("caseSheet", sheet))
                                     visit = JSONObject(v.toString()).put("caseSheet", sheet)
                                 } catch (e: Exception) { errs["sheet"] = e.message ?: "Couldn't build the case sheet" }

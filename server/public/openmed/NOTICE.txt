@@ -1,0 +1,2 @@
+guard.js bundles OpenMed (https://github.com/maziyarpanahi/openmed, Apache-2.0, Copyright Maziyar Panahi)
+and Transformers.js (Apache-2.0) with ONNX Runtime Web (MIT). Built from /openmed-guard in the Rx-Clinic repo.

@@ -131,10 +131,15 @@ class Api(private val baseUrl: String) {
         post("/api/doctor/visit/save", JSONObject().put("session", session).put("id", id).put("patch", patch))
     }
 
-    /** Asks the AI (OpenAI, through the server) for a JSON answer. */
-    suspend fun aiJson(session: String, prompt: String): JSONObject {
-        val o = post("/api/ai", JSONObject().put("session", session).put("prompt", prompt).put("json", true))
-        return o.optJSONObject("json") ?: throw ApiException("The AI reply was empty. Try again.")
+    /**
+     * Asks the AI (through the server) for a JSON answer. Patient identifiers are replaced on this phone
+     * first (OpenMed, see PrivacyGuard) and put back into the answer.
+     */
+    suspend fun aiJson(session: String, prompt: String, known: List<String> = emptyList()): JSONObject {
+        val g = PrivacyGuard.protect(prompt, known)
+        val o = post("/api/ai", JSONObject().put("session", session).put("prompt", g.text).put("json", true))
+        val j = o.optJSONObject("json") ?: throw ApiException("The AI reply was empty. Try again.")
+        return PrivacyGuard.restore(j, g.map)
     }
 
     /** Who the software is licensed to, plan and expiry date (no sign-in needed). */
