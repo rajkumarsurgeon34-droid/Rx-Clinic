@@ -46,6 +46,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Patient-data guard: doctors start loading the on-device OpenMed model straight away.
+        PrivacyGuard.init(this, vm.prefs.serverUrl, warm = vm.prefs.staffRole == "doctor")
         setContent {
             val inCall = vm.state != CallState.Idle
             SideEffect {

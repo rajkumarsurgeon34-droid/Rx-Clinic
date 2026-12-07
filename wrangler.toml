@@ -17,6 +17,11 @@ OPENAI_MODEL = "gpt-4o-mini"
 CLAUDE_MODEL = "claude-sonnet-5-5"
 CLINIC_TZ_MINUTES = "330"
 
+# Static files (the on-device OpenMed patient-data guard used before AI calls: /openmed/guard.js).
+[assets]
+directory = "./server/public"
+html_handling = "none"
+
 # The clinic database. No ID needed: on the first deploy Wrangler (4.45+) creates
 # the D1 database "rxclinic-db" automatically and links it to this worker.
 [[d1_databases]]

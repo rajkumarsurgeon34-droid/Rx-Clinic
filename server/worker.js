@@ -397,8 +397,8 @@ async function ensureRoom(env, appt) {
 
 const DOCTOR_SYSTEM = "You assist qualified doctors in an Indian hospital. The doctor makes every decision. Be accurate and concise.";
 
-async function askOpenAI(env, prompt, wantJson, system = DOCTOR_SYSTEM) {
-  return chatOpenAI(env, [{ role: "system", content: system }, { role: "user", content: prompt }], wantJson);
+async function askOpenAI(env, prompt, wantJson, system = DOCTOR_SYSTEM, known = []) {
+  return chatOpenAI(env, [{ role: "system", content: system }, { role: "user", content: prompt }], wantJson, known);
 }
 
 // Pulls one JSON object out of a model's reply (tolerates code fences or a sentence around it).
@@ -458,7 +458,65 @@ async function chatWorkersAI(env, messages, wantJson) {
 
 // Order: Claude key → OpenAI key → free Cloudflare Workers AI. A paid provider that fails
 // for billing reasons (no credit, quota) falls back to Workers AI so the clinic keeps working.
-async function chatOpenAI(env, messages, wantJson) {
+// ---------- patient-data guard (server side) ----------
+// Every AI call goes through here. Phone numbers, Aadhaar, Patient IDs, e-mail, hospital numbers and
+// "Mr./Mrs. Name" are swapped for placeholders before the text leaves for the AI provider, and put back
+// in the answer. The HMIS and the app also run OpenMed on the device first (/openmed/guard.js),
+// which catches names and places in free text; this is the safety net for every path.
+const GUARD_PATTERNS = [
+  ["EMAIL", /\b[\w.+-]+@[\w-]+\.[\w.-]+\b/g],
+  ["ID", /\bRX\d{5,}\b/g],
+  ["ID", /\b\d{4}[ -]?\d{4}[ -]?\d{4}\b/g],
+  ["PHONE", /(?:\+91[\s-]?|\b0)?\b[6-9]\d{4}[\s-]?\d{5}\b/g],
+  ["ID", /\b(?:IP|OP|UHID|MRD|MRN|CR|Reg(?:istration)?|Bed)\.?\s*(?:No\.?|Number|#)?\s*[:\-]?\s*[A-Z]{0,4}[\/\-]?\d[\d\/\-]{2,}\b/gi],
+  ["PIN", /\b(?:PIN|Pincode|Pin code)\s*[:\-]?\s*\d{6}\b/gi],
+  ["NAME", /\b(?:Mr|Mrs|Ms|Miss|Master|Baby|Smt|Shri|Sri|Thiru|Selvi|Kumari|Selvan)\.?\s+((?:[A-Z]\.\s?)*[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})/g, 1],
+  ["NAME", /\b(?:[SDWCsdwc]\/[Oo]|[Ss]on of|[Dd]aughter of|[Ww]ife of|[Hh]usband of|[Cc]are of)\s*[:\-]?\s*((?:[A-Z]\.\s?)*[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})/g, 1],
+];
+
+function guardText(text, ctx) {
+  if (typeof text !== "string" || !text) return text;
+  const spans = [];
+  for (const [label, re, group] of GUARD_PATTERNS) {
+    re.lastIndex = 0; let m;
+    while ((m = re.exec(text))) {
+      let s = m.index, e = m.index + m[0].length;
+      if (group) { const g = m[group]; s = m.index + m[0].lastIndexOf(g); e = s + g.length; }
+      spans.push({ s, e, label });
+    }
+  }
+  for (const k of ctx.known) {
+    const re = new RegExp("\\b" + k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "gi"); let m;
+    while ((m = re.exec(text))) spans.push({ s: m.index, e: m.index + m[0].length, label: "NAME" });
+  }
+  if (!spans.length) return text;
+  spans.sort((a, b) => a.s - b.s || b.e - a.e);
+  const keep = [];
+  for (const x of spans) { const l = keep[keep.length - 1]; if (l && x.s < l.e) { l.e = Math.max(l.e, x.e); continue; } keep.push({ ...x }); }
+  let out = text;
+  for (const x of keep.reverse()) {
+    const surface = text.slice(x.s, x.e), key = x.label + "|" + surface.toLowerCase();
+    if (!ctx.ph[key]) { ctx.n[x.label] = (ctx.n[x.label] || 0) + 1; ctx.ph[key] = `[${x.label}_W${ctx.n[x.label]}]`; ctx.map[ctx.ph[key]] = surface; }
+    out = out.slice(0, x.s) + ctx.ph[key] + out.slice(x.e);
+  }
+  return out;
+}
+
+function guardRestore(value, map) {
+  if (!Object.keys(map).length) return value;
+  const fix = (s) => s.replace(/\[[A-Z]+_W\d+\]/g, (m) => (Object.hasOwn(map, m) ? map[m] : m));
+  if (typeof value === "string") return fix(value);
+  try { return JSON.parse(fix(JSON.stringify(value))); } catch { return value; }
+}
+
+async function chatOpenAI(env, messages, wantJson, known = []) {
+  const ctx = { map: {}, ph: {}, n: {}, known: known.map((k) => String(k || "").trim()).filter((k) => k.length >= 3) };
+  const safe = messages.map((m) => ({ ...m, content: guardText(m.content, ctx) }));
+  const r = await chatProvider(env, safe, wantJson);
+  return guardRestore(r, ctx.map);
+}
+
+async function chatProvider(env, messages, wantJson) {
   const fallback = async (e) => {
     if (env.AI && /credit|quota|billing|insufficient|429|balance/i.test(String(e?.message))) return chatWorkersAI(env, messages, wantJson);
     throw e;
@@ -1342,7 +1400,7 @@ async function handle(request, env) {
       const lang = Object.hasOwn(LANG_NAMES, String(body.lang)) ? body.lang : "en";
       const qa = (Array.isArray(body.qa) ? body.qa : []).slice(0, 60).map((x) => ({ q: clean(x?.q, 600), a: clean(x?.a, 600) }));
       let caseSheet = null;
-      try { caseSheet = (await askOpenAI(env, caseSheetPrompt(qa, clean(p.age, 3), clean(p.sex, 10), lang), true)).json || null; } catch { caseSheet = null; }
+      try { caseSheet = (await askOpenAI(env, caseSheetPrompt(qa, clean(p.age, 3), clean(p.sex, 10), lang), true, DOCTOR_SYSTEM, name.split(/\s+/).concat(name))).json || null; } catch { caseSheet = null; }
       const { date } = clinicNow(env);
       const today = (await D.prepare("SELECT data FROM docs WHERE coll = 'visits' AND json_extract(data, '$.date') = ?").bind(date).all()).results || [];
       const token = today.reduce((m, r) => Math.max(m, Number(JSON.parse(r.data).token) || 0), 0) + 1;
@@ -3145,8 +3203,9 @@ label.f{display:grid;gap:4px;font-size:12px;color:var(--muted);font-weight:600}l
 @media print{.top,.tabs,.side,.acts,.btn,.sub{display:none!important}.chart{display:block}body{background:#fff}}
 </style></head><body>
 <div class="top"><div class="logo" id="home"><b>℞</b>Rx Clinic<small>HMIS</small></div><input id="q" placeholder="Search patient: name, Patient ID, mobile"><div class="sp"></div>
-<div class="u"><b id="me"></b><br><span id="role"></span></div><button id="out">Sign out</button></div>
+<div class="u"><b id="me"></b><br><span id="role"></span></div><button id="guard" title="Patient-data guard (OpenMed)">🛡️</button><button id="out">Sign out</button></div>
 <main id="app"><div class="empty">Loading…</div></main>
+<script type="module" src="/openmed/guard.js"></script>
 <script>
 const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
 // The Rx Clinic app opens /hmis#s=<session> so the signed-in user doesn't sign in again.
@@ -3378,7 +3437,20 @@ function readForm(root){const o={};$$("input,select,textarea",root).forEach(x=>{
 const isDoc=()=>ME.role==="doctor"||ME.role==="admin";
 const isBill=()=>ME.role==="billing"||ME.role==="admin";
 const inr=(x)=>"₹"+Math.round(x||0).toLocaleString("en-IN");
-async function aiJson(prompt){const r=await api("/api/ai",{prompt,json:true});if(!r.json)throw new Error("The AI gave no answer. Try again.");return r.json}
+// Patient-data guard: OpenMed runs on this device and swaps names, numbers and places for [NAME_1]-style
+// placeholders before the prompt leaves; the answer comes back with the real values put in again.
+async function guardIn(text){const G=window.RxGuard;if(!G)return{text,map:{}};try{const known=[C?.visit?.patient?.name,IPD?.patient?.name].filter(Boolean);return await G.protect(text,{known})}catch{return{text,map:{}}}}
+const guardOut=(v,g)=>window.RxGuard&&g.map?RxGuard.restore(v,g.map):v;
+async function aiJson(prompt){const g=await guardIn(prompt);const r=await api("/api/ai",{prompt:g.text,json:true});if(!r.json)throw new Error("The AI gave no answer. Try again.");return guardOut(r.json,g)}
+function guardUi(){const b=$("#guard");if(!b||!window.RxGuard)return;
+ RxGuard.onChange((st)=>{b.textContent=!st.enabled?"🛡️ Off":st.state==="ready"?"🛡️ On":st.state==="downloading"?"🛡️ "+st.progress+"%":st.state==="error"?"🛡️ !":"🛡️";});
+ b.onclick=()=>{const st=RxGuard.state();modal('<div class="rep"><h2>Patient-data guard</h2><p>Before anything is sent to the AI, <b>OpenMed</b> runs on this device and replaces names, places, phone, Aadhaar, Patient ID and hospital numbers with placeholders such as [NAME_1]. The AI answer comes back with the real details put in again. The note is never sent anywhere to be checked.</p>'+
+  '<p>Status: <b>'+esc(!st.enabled?"switched off (number check only)":st.state==="ready"?"ready on this device":st.state==="downloading"?"downloading the model ("+st.progress+"%) — one time, about 70 MB":st.state==="error"?"could not load the model — number check only ("+st.error+")":"loading")+'</b></p>'+
+  '<p><small>The server also removes phone, Aadhaar, Patient ID, e-mail and "Mr./Mrs. Name" from every AI call. Report photos and PDFs are read by the AI as images, so names printed on them are not hidden.</small></p>'+
+  '<p><button class="btn" id="gtog">'+(st.enabled?"Switch the on-device guard off":"Switch the on-device guard on")+'</button></p></div>');
+  $("#gtog").onclick=()=>{RxGuard.setEnabled(!RxGuard.enabled());$(".modal")?.remove()}}}
+function guardStart(){guardUi();const go=()=>{if((ME.role||sessionStorage.getItem("rx_role"))==="doctor")RxGuard.warm()};go();setTimeout(go,4000)}
+if(window.RxGuard)guardStart();else window.addEventListener("rxguard-ready",guardStart,{once:true});
 
 // ---------- inpatient chart ----------
 let IPD=null,ITAB="over";
@@ -3866,7 +3938,7 @@ paneResults=async function(){_paneResults();const p=C.patient||C.visit.patient||
 // AI reads a report photo or PDF; the doctor checks it against the original.
 async function aiReadReport(id,btn){const v=C.visit||{},cs=v.caseSheet||{};btn.disabled=true;btn.textContent="Reading…";
  const ctx=[(v.patient?.age||"")+" y "+(v.patient?.sex||""),(cs.chiefComplaints||[]).map(c=>c.complaint+" "+(c.duration||"")).join("; "),cs.hpi||"",v.rx?.dx||v.work?.provisional||""].filter(Boolean).join("\\n");
- try{const r=await api("/api/ai/report",{fileId:id,context:ctx});const j=r.read||{};
+ try{const g=await guardIn(ctx);const r=await api("/api/ai/report",{fileId:id,context:g.text});const j=guardOut(r.read||{},g);
   const fl=(f)=>f==="critical"||f==="high"||f==="low"||f==="abnormal";
   modal('<div class="rep"><h2>AI reading of the report</h2><p><small>Check every value against the original report before using it.</small></p><p><b>'+esc(j.reportType||"Report")+'</b> '+esc(j.reportDate||"")+(j.patientNameOnReport?' · name on report: '+esc(j.patientNameOnReport):"")+'</p>'+
    ((j.findings||[]).length?'<table><thead><tr><th>Test</th><th>Value</th><th>Range</th><th>Flag</th></tr></thead><tbody>'+j.findings.map(f=>'<tr><td>'+esc(f.test)+'</td><td style="'+(fl(f.flag)?"color:var(--red);font-weight:700":"")+'">'+esc(f.value)+' '+esc(f.unit||"")+'</td><td>'+esc(f.range||"")+'</td><td>'+esc(f.flag||"")+'</td></tr>').join("")+'</tbody></table>':"")+
