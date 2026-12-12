@@ -104,16 +104,22 @@ class Api(private val baseUrl: String) {
         return post("/api/checkin/next", JSONObject().put("lang", lang).put("age", age).put("sex", sex).put("turns", arr))
     }
 
+    /** The system-wise chief complaints list, with each item in the patient's language beside the English. */
+    suspend fun complaintsMaster(lang: String): JSONObject = post("/api/complaints/master", JSONObject().put("lang", lang))
+
     /** Saves the check-in; the server builds the English case sheet. Returns { token, patientId, newPatient }. */
     suspend fun checkinFinish(
         name: String, age: String, sex: String, phone: String, lang: String,
         qa: List<Pair<String, String>>, urgent: Boolean, patientId: String = "", patientSession: String? = null,
+        complaints: List<Pair<String, String>> = emptyList(),
     ): JSONObject {
         val arr = JSONArray()
         qa.forEach { (q, a) -> arr.put(JSONObject().put("q", q).put("a", a)) }
+        val cc = JSONArray()
+        complaints.forEach { (sys, c) -> cc.put(JSONObject().put("system", sys).put("complaint", c)) }
         val o = post("/api/checkin/finish", JSONObject()
             .put("patient", JSONObject().put("name", name).put("age", age).put("sex", sex).put("phone", phone).put("id", patientId))
-            .put("lang", lang).put("qa", arr).put("urgent", urgent).apply { if (patientSession != null) put("patientSession", patientSession) })
+            .put("lang", lang).put("qa", arr).put("complaints", cc).put("urgent", urgent).apply { if (patientSession != null) put("patientSession", patientSession) })
         return o
     }
 
