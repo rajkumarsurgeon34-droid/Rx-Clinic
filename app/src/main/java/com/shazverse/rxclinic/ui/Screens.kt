@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.Badge
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.Biotech
 import androidx.compose.material.icons.filled.CalendarMonth
@@ -98,7 +99,7 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-private enum class Screen { Home, PatientHome, Book, MyAppointments, StaffLogin, DoctorDay, DoctorHome, OpdQueue, Case, Checkin, Nurse, Pharmacy, Lab, Diagnostics, Admin, PatientAccount, Registry, Billing, Inpatients, PriceList, FollowUps, Plan, Hmis }
+private enum class Screen { Home, PatientHome, PatientBot, Book, MyAppointments, StaffLogin, DoctorDay, DoctorHome, OpdQueue, Case, Checkin, Nurse, Pharmacy, Lab, Diagnostics, Admin, PatientAccount, Registry, Billing, Inpatients, PriceList, FollowUps, Plan, Hmis }
 
 private fun roleScreen(role: String) = when (role) {
     "doctor" -> Screen.DoctorHome; "staff" -> Screen.Nurse; "pharmacy" -> Screen.Pharmacy
@@ -145,7 +146,9 @@ fun RxApp(vm: CallViewModel, withMedia: (() -> Unit) -> Unit) {
                 onCheckin = { screen = Screen.Checkin },
                 onBook = { screen = Screen.Book },
                 onMine = { screen = Screen.MyAppointments },
+                onBot = { screen = Screen.PatientBot },
             )
+            Screen.PatientBot -> PatientBotScreen(vm, onBack = { screen = Screen.PatientHome })
             Screen.Book -> BookScreen(vm, onBack = { screen = Screen.PatientHome }, onDone = { screen = Screen.MyAppointments })
             Screen.MyAppointments -> MyAppointments(vm, withMedia, onBack = { screen = Screen.PatientHome }, onBook = { screen = Screen.Book })
             Screen.StaffLogin -> StaffLogin(vm, loginRole, onBack = { screen = Screen.Home }, onIn = { hmisStart = ""; screen = Screen.Hmis })
@@ -317,13 +320,14 @@ private fun SettingsDialog(vm: CallViewModel, onDismiss: () -> Unit) {
 // ---------------- Patient ----------------
 
 @Composable
-private fun PatientHome(vm: CallViewModel, onAccount: () -> Unit, onBack: () -> Unit, onCheckin: () -> Unit, onBook: () -> Unit, onMine: () -> Unit) {
+private fun PatientHome(vm: CallViewModel, onAccount: () -> Unit, onBack: () -> Unit, onCheckin: () -> Unit, onBook: () -> Unit, onMine: () -> Unit, onBot: () -> Unit) {
     Column(Modifier.fillMaxSize()) {
         TopBar("Patient", onBack)
         Column(Modifier.padding(horizontal = 16.dp)) {
             if (vm.prefs.patientSession != null) RoleCard("${vm.prefs.patientName} · ${vm.prefs.patientId}", "My Patient ID, visits, prescriptions and reports", Icons.Filled.Badge, onAccount)
             else RoleCard("Register / sign in", "Get your Patient ID (linked to your mobile or Aadhaar)", Icons.Filled.Badge, onAccount)
-            RoleCard("Check-in at the clinic", "Answer a few questions before you see the doctor (English, தமிழ், हिन्दी)", Icons.Filled.Assignment, onCheckin)
+            RoleCard("Check-in at the clinic", "Answer a few questions before you see the doctor (English, தமிழ், हिन्दी, తెలుగు, ಕನ್ನಡ, മലയാളം)", Icons.Filled.Assignment, onCheckin)
+            RoleCard("Ask SRK Bot", "Questions about your medicines, reports, review date, timings or booking", Icons.AutoMirrored.Filled.Chat, onBot)
             RoleCard("Book an appointment", "Visit the clinic or see the doctor on video", Icons.Filled.CalendarMonth, onBook)
             RoleCard("My appointments", "Check your booking and join your video teleconsult", Icons.Filled.EventAvailable, onMine)
         }
