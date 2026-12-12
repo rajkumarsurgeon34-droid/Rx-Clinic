@@ -3436,6 +3436,7 @@ label.f{display:grid;gap:4px;font-size:12px;color:var(--muted);font-weight:600}l
 .aibox{border:1px solid #c9d8f0;background:#eef4fd;border-radius:10px;padding:10px 12px;margin:8px 0}.aibox h4{margin:2px 0 6px;font-size:16px}.aibox small{color:var(--muted)}.aibox ul{margin:4px 0 6px 18px;padding:0}.aibox p{margin:4px 0}
 .ccc{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;background:var(--card)}.cch{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}.cch small,.ccr small{color:var(--muted)}.ccc .x,.ccr .x{margin-left:auto;border:0;background:none;font-size:18px;color:var(--muted);cursor:pointer}
 .ccr{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--line)}.ccr .f{margin:0}.seg{display:inline-flex}.seg button{border:1px solid var(--line);background:var(--card);padding:4px 10px;font-size:12.5px;cursor:pointer}.seg button:first-child{border-radius:6px 0 0 6px}.seg button:last-child{border-radius:0 6px 6px 0}.seg button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.sysg{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 4px}.sysg button{border:1px solid var(--line);background:var(--soft);border-radius:8px;padding:6px 10px;font-size:13px;cursor:pointer}.sysg button.on{background:var(--accent);color:#fff;border-color:var(--accent)}.sysg button b{background:#fff;color:var(--accent);border-radius:999px;padding:0 6px;margin-left:4px;font-size:11px}.panel .hint{color:var(--muted);font-size:12.5px;margin-top:6px}
 .sug2{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;max-height:240px;overflow:auto}.sug2 button{border:1px solid var(--line);background:var(--card);border-radius:999px;padding:5px 11px;font-size:13px;cursor:pointer}.sug2 small{color:var(--muted)}.sug2 .hint{color:var(--muted);font-size:12.5px}
 #srkb{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:60;width:58px;height:58px;border-radius:50%;border:0;background:var(--top);color:#fff;font:700 15px system-ui;box-shadow:0 6px 18px rgba(0,0,0,.25)}#srkb b{position:absolute;top:-4px;right:-4px;background:var(--red);color:#fff;border-radius:999px;font-size:11px;min-width:20px;padding:2px 5px;display:none}
 #srkp{position:fixed;right:16px;bottom:calc(84px + env(safe-area-inset-bottom));z-index:61;width:380px;max-width:calc(100vw - 24px);height:560px;max-height:calc(100vh - 110px);background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.25);display:none;flex-direction:column;overflow:hidden}
@@ -3564,19 +3565,21 @@ const rosRow=c=>'<div class="ccr" data-id="'+c.id+'"><b>'+esc(c.complaint)+'</b>
  (c.state==="Present"?ccIn(c,"duration","Duration",'type="number" min="0" step="any" style="max-width:80px"')+ccSel(c,"durUnit","Unit")+ccIn(c,"notes","Notes"):"")+'<button class="x" data-rm title="Remove">×</button></div>';
 async function paneComplaints(){
  if(!CCM){$("#pane").innerHTML='<div class="empty">Loading the complaints list…</div>';try{CCM=(await api("/api/complaints/master",{lang:"en"})).systems}catch(e){$("#pane").innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}}
- if(!CCS||CCS.vid!==C.vid)CCS={vid:C.vid,list:JSON.parse(JSON.stringify(C.visit.complaints||[])),hopi:C.visit.hopi||"",dirty:false,q:"",sys:"",kind:"cc"};
+ if(!CCS||CCS.vid!==C.vid)CCS={vid:C.vid,list:JSON.parse(JSON.stringify(C.visit.complaints||[])),hopi:C.visit.hopi||"",dirty:false,q:"",sys:"0",kind:"cc"};
  drawCC();
 }
 function ccSearch(){const q=CCS.q.trim().toLowerCase(),out=[];
- CCM.forEach((s,si)=>{if(CCS.sys!==""&&String(si)!==CCS.sys)return;s.items.forEach((it,ii)=>{if(!q||(it.en+" "+it.syn).toLowerCase().includes(q))out.push([si,ii])})});
- return (q||CCS.sys!=="")?out.slice(0,80):[]}
+ CCM.forEach((s,si)=>{if(!q&&String(si)!==CCS.sys)return;s.items.forEach((it,ii)=>{if(!q||(it.en+" "+it.syn).toLowerCase().includes(q))out.push([si,ii])})});
+ return q?out.slice(0,80):out}
 function drawCC(){
  const L=CCS.list,cc=L.filter(c=>c.kind!=="ros").sort((a,b)=>ccDays(b)-ccDays(a)),ros=L.filter(c=>c.kind==="ros"),ver=C.visit.complaintsVerified,R=ccSearch();
  $("#pane").innerHTML='<div class="panel"><h3>Add complaints <small>search by name or synonym, or pick a system</small></h3><div class="pb"><div class="fr">'+
   '<label class="f">Search<input id="ccq" value="'+esc(CCS.q)+'" placeholder="e.g. chest pain, PND, loose stools"></label>'+
-  '<label class="f">System<select id="ccs"><option value="">All systems</option>'+CCM.map((s,i)=>'<option value="'+i+'"'+(CCS.sys===String(i)?" selected":"")+'>'+esc(s.icon+" "+s.name)+'</option>').join("")+'</select></label>'+
+
   '<label class="f">Add as<select id="cck"><option value="cc"'+(CCS.kind==="cc"?" selected":"")+'>Chief complaint</option><option value="ros"'+(CCS.kind==="ros"?" selected":"")+'>Review of systems</option></select></label></div>'+
-  '<div class="sug2">'+R.map(([si,ii])=>{const it=CCM[si].items[ii];const have=L.some(c=>c.complaint===it.en&&(c.kind||"cc")===CCS.kind);return '<button data-add="'+si+":"+ii+'"'+(have?' disabled style="opacity:.45"':"")+'>'+esc(it.en)+(CCS.sys===""?' <small>'+esc(CCM[si].name)+'</small>':"")+'</button>'}).join("")+(R.length===0&&CCS.q?'<span class="hint">No match. Add it as a custom complaint below.</span>':"")+'</div>'+
+  '<div class="sysg">'+CCM.map((s,i)=>{const n=L.filter(c=>c.system===s.name).length;return '<button data-sys="'+i+'" class="'+(!CCS.q&&CCS.sys===String(i)?"on":"")+'">'+s.icon+" "+esc(s.name)+(n?' <b>'+n+'</b>':"")+'</button>'}).join("")+'</div>'+
+  (CCS.q?'<div class="hint">Search results from all systems</div>':'<div class="hint">'+esc(CCM[+CCS.sys]?.name||"")+' · tap a complaint to add it</div>')+
+  '<div class="sug2">'+R.map(([si,ii])=>{const it=CCM[si].items[ii];const have=L.some(c=>c.complaint===it.en&&(c.kind||"cc")===CCS.kind);return '<button data-add="'+si+":"+ii+'"'+(have?' disabled style="opacity:.45"':"")+'>'+esc(it.en)+(CCS.q?' <small>'+esc(CCM[si].name)+'</small>':"")+'</button>'}).join("")+(R.length===0&&CCS.q?'<span class="hint">No match. Add it as a custom complaint below.</span>':"")+'</div>'+
   '<div class="fr"><label class="f">Custom complaint<input id="ccx" placeholder="A complaint not in the list"></label><button class="btn" id="ccxa" style="align-self:end">Add</button></div></div></div>'+
  '<div class="panel"><h3>Chief complaints <small>patient-reported symptoms · arranged oldest first by duration</small></h3><div class="pb">'+(cc.length?cc.map(ccCard).join(""):'<div class="empty">No chief complaints yet</div>')+'</div></div>'+
  '<div class="panel"><h3>Review of systems <small>kept separate from chief complaints · nothing is taken as absent unless marked Absent</small></h3><div class="pb">'+(ros.length?ros.map(rosRow).join(""):'<div class="empty">Nothing reviewed yet. Choose "Add as: Review of systems" above.</div>')+'</div></div>'+
@@ -3584,7 +3587,7 @@ function drawCC(){
  '<div class="panel"><div class="pb" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">'+(ver&&!CCS.dirty?'<span class="pill grn">Verified by '+esc(ver.by)+' · '+tm(ver.at)+'</span>':'<span class="pill amb">Not verified by a doctor</span>')+'<span style="flex:1"></span><button class="btn" id="ccsave">Save draft</button>'+(isDoc()?'<button class="btn p" id="ccv">Verify and finalise</button>':"")+'</div></div>';
  const find=el=>CCS.list.find(c=>c.id===el.closest("[data-id]").dataset.id);
  const q=$("#ccq");q.oninput=()=>{CCS.q=q.value;const p=q.selectionStart;drawCC();const n=$("#ccq");n.focus();n.setSelectionRange(p,p)};
- $("#ccs").onchange=e=>{CCS.sys=e.target.value;drawCC()};$("#cck").onchange=e=>{CCS.kind=e.target.value;drawCC()};
+ $$("[data-sys]").forEach(b=>b.onclick=()=>{CCS.sys=b.dataset.sys;CCS.q="";drawCC()});$("#cck").onchange=e=>{CCS.kind=e.target.value;drawCC()};
  const add=(system,complaint)=>{CCS.list.push({id:ccUid(),kind:CCS.kind,state:CCS.kind==="cc"?"Present":"Not assessed",source:"doctor",system,complaint});CCS.dirty=true;drawCC()};
  $$("[data-add]").forEach(b=>b.onclick=()=>{const [si,ii]=b.dataset.add.split(":").map(Number);add(CCM[si].name,CCM[si].items[ii].en)});
  $("#ccxa").onclick=()=>{const t=$("#ccx").value.trim();if(t)add("Custom",t)};
