@@ -395,6 +395,14 @@ async function ensureRoom(env, appt) {
 
 // ---------- OpenAI ----------
 
+function botSystem(c, me) {
+  return `You are SRK Bot, the AI assistant built into Rx Clinic at ${c.name || "this hospital"} in India, made by ShazVerse Technologies. ` +
+    `You are talking with ${me.user.name || "a staff member"} (${me.role}). Help hospital staff with clinical questions, drug doses and interactions, guidelines, ` +
+    `nursing care, writing notes, letters and messages, and how to use Rx Clinic (OPD, case sheets, beds and inpatients, theatre, pharmacy, lab and scans, billing, insurance, ` +
+    `home care, emergency, general store, medical records and ICD-10 coding). Follow Indian practice: generic drug names, metric units, INR. ` +
+    `Be accurate and brief; say so when you are not sure. For decisions about a patient, the treating doctor decides. ` +
+    `Write plain text in short paragraphs or simple lists, no tables. Never ask for or repeat Aadhaar, phone numbers or other identifiers.`;
+}
 const DOCTOR_SYSTEM = "You assist qualified doctors in an Indian hospital. The doctor makes every decision. Be accurate and concise.";
 
 async function askOpenAI(env, prompt, wantJson, system = DOCTOR_SYSTEM, known = []) {
@@ -2803,6 +2811,53 @@ async function handle(request, env) {
     }
 
     // ----- AI (OpenAI), for the doctor's tools -----
+    // ----- SRK Bot (AI assistant for every staff login) and the hospital's own staff chat room -----
+    case "/api/bot/ask": {
+      const me = await requireUser(env, body.session, STAFF_ROLES);
+      await rateLimit(env, request, "bot", 60, 10);
+      const msgs = (Array.isArray(body.messages) ? body.messages : []).slice(-12)
+        .map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: clean(m.content, 4000) })).filter((m) => m.content);
+      if (!msgs.length || msgs[msgs.length - 1].role !== "user") throw new HttpError(400, "Type a question");
+      const r = await chatOpenAI(env, [{ role: "system", content: botSystem(await clinicInfo(env), me) }, ...msgs], false);
+      return json({ reply: String(r.text || "").trim() || "Sorry, I have no answer. Please try again." });
+    }
+
+    case "/api/team/list": {
+      await requireUser(env, body.session, STAFF_ROLES);
+      const since = Math.max(Number(body.since) || 0, Date.now() - 30 * 864e5);
+      const list = (await listDocs(env, "teamchat", "json_extract(data, '$.at') > ?", [since])).sort((a, b) => a.at - b.at).slice(-200);
+      return json({ messages: list });
+    }
+
+    case "/api/team/send": {
+      const me = await requireUser(env, body.session, STAFF_ROLES);
+      await rateLimit(env, request, "team", 120, 10);
+      const text = clean(body.text, 2000);
+      if (!text) throw new HttpError(400, "Type a message");
+      await putDoc(env, "teamchat", crypto.randomUUID(), { at: Date.now(), by: me.user.name || me.role, role: me.role, uid: me.uid, text });
+      if (/@srk\b/i.test(text)) {
+        const recent = (await listDocs(env, "teamchat", "json_extract(data, '$.at') > ?", [Date.now() - 864e5])).sort((a, b) => a.at - b.at).slice(-12);
+        const conv = recent.map((m) => ({ role: m.bot ? "assistant" : "user", content: m.bot ? m.text : `${m.by} (${m.role}): ${m.text}` }));
+        let reply;
+        try {
+          const r = await chatOpenAI(env, [{ role: "system", content: botSystem(await clinicInfo(env), me) + " You are in the hospital's shared staff chat that everyone can read. Answer the latest message that mentions @SRK, addressing that person by name." }, ...conv], false);
+          reply = String(r.text || "").trim() || "Sorry, I have no answer.";
+        } catch (e) { reply = "I couldn't answer just now (" + (e.message || "AI error") + ")."; }
+        await putDoc(env, "teamchat", crypto.randomUUID(), { at: Date.now(), by: "SRK Bot", role: "bot", bot: true, text: clean(reply, 6000) });
+      }
+      return json({ ok: true });
+    }
+
+    case "/api/team/delete": {
+      const me = await requireUser(env, body.session, STAFF_ROLES);
+      const id = String(body.id || "");
+      const m = await getDoc(env, "teamchat", id);
+      if (!m) throw new HttpError(404, "Message not found");
+      if (me.role !== "admin" && m.uid !== me.uid) throw new HttpError(403, "You can delete only your own messages");
+      await (await db(env)).prepare("DELETE FROM docs WHERE coll = 'teamchat' AND id = ?").bind(id).run();
+      return json({ ok: true });
+    }
+
     case "/api/ai": {
       await requireStaff(env, body.session, ["doctor"]);
       const prompt = clean(body.prompt, 60000);
@@ -3279,6 +3334,15 @@ td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle}tr
 .panel>h3 small{text-transform:none;letter-spacing:0;opacity:.85;font-weight:400}.panel table{min-width:0}.panel th{background:#f1f6f7;color:var(--muted);font-size:11px}.panel td{font-size:12.5px}.pb{padding:12px;display:grid;gap:10px}
 label.f{display:grid;gap:4px;font-size:12px;color:var(--muted);font-weight:600}label.f input,label.f select,label.f textarea{border:1px solid var(--line);border-radius:5px;padding:7px 9px;background:#fff;color:var(--fg);font-weight:400;font-size:13.5px;width:100%}
 .fr{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+#srkb{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:60;width:58px;height:58px;border-radius:50%;border:0;background:var(--top);color:#fff;font:700 15px system-ui;box-shadow:0 6px 18px rgba(0,0,0,.25)}#srkb b{position:absolute;top:-4px;right:-4px;background:var(--red);color:#fff;border-radius:999px;font-size:11px;min-width:20px;padding:2px 5px;display:none}
+#srkp{position:fixed;right:16px;bottom:calc(84px + env(safe-area-inset-bottom));z-index:61;width:380px;max-width:calc(100vw - 24px);height:560px;max-height:calc(100vh - 110px);background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.25);display:none;flex-direction:column;overflow:hidden}
+#srkp.on{display:flex}#srkp .sh{background:var(--top);color:#fff;padding:10px 12px;display:flex;align-items:center;gap:8px}#srkp .sh b{flex:1;font-size:15px}#srkp .sh button{background:none;border:0;color:#fff;font-size:20px;line-height:1}
+#srkp .st{display:flex;border-bottom:1px solid var(--line)}#srkp .st button{flex:1;border:0;background:none;padding:9px;font-weight:600;color:var(--muted);border-bottom:2px solid transparent}#srkp .st button.on{color:var(--accent);border-color:var(--accent)}
+#srkp .sm{flex:1;overflow:auto;padding:10px;display:flex;flex-direction:column;gap:8px;background:var(--bg)}#srkp .bm{max-width:85%;padding:8px 10px;border-radius:12px;background:var(--card);border:1px solid var(--line);white-space:pre-wrap;word-wrap:break-word;font-size:13.5px}
+#srkp .bm.me{align-self:flex-end;background:var(--soft);border-color:#bfe3dc}#srkp .bm.bot{border-color:#c9d8f0;background:#eef4fd}#srkp .bm small{display:block;color:var(--muted);font-size:11px;margin-bottom:2px}#srkp .bm .x{float:right;border:0;background:none;color:var(--muted);cursor:pointer;margin-left:6px}
+#srkp .sf{display:flex;gap:6px;padding:8px;border-top:1px solid var(--line)}#srkp textarea{flex:1;resize:none;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:14px}#srkp .sf .btn{align-self:flex-end}
+#srkp .sug{display:flex;flex-wrap:wrap;gap:6px}#srkp .sug button{border:1px solid var(--line);background:var(--card);border-radius:999px;padding:5px 10px;font-size:12.5px}#srkp .hint{font-size:12px;color:var(--muted);text-align:center}
+@media (max-width:560px){#srkp{right:0;left:0;bottom:0;width:100vw;max-width:100vw;height:100%;max-height:100%;border-radius:0}}@media print{#srkb,#srkp{display:none!important}}
 .cks{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px}.cks label{display:flex;gap:5px;align-items:center}.cks b{width:100%;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:4px}
 .acts{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
 .note{border:1px solid var(--line);border-radius:6px;padding:10px;font-size:13px}.note h5{margin:0 0 4px;font-size:13px}.note .m{color:var(--muted);font-size:12px}.note dl{margin:6px 0 0;display:grid;grid-template-columns:160px 1fr;gap:3px 10px}.note dt{color:var(--muted)}.note dd{margin:0;white-space:pre-wrap}
@@ -4177,10 +4241,49 @@ function deathForm(x){const v=x||{};const ro=!isDoc();
  $("#dp",m)&&($("#dp",m).onclick=()=>{const f=readForm($("#df",m));modal('<div class="rep">'+head()+'<h3 style="text-align:center">Medical certificate of cause of death · '+esc(v.no)+'</h3><p style="text-align:center"><small>Hospital in-patient death (Form 4 style) · for the Registrar of Births and Deaths</small></p>'+row2([["Name of deceased",f.name+(v.patientId?" · "+v.patientId:"")],["Age / sex",[f.age,f.sex].filter(Boolean).join(" / ")],["Father / husband",f.relative],["Address",f.address],["Date and time of death",dt(f.date)+" "+f.time],["Place",f.place+(f.ipNo?" · "+f.ipNo:"")],["I (a) Immediate cause",f.causeA+(f.intA?" · interval "+f.intA:"")],["(b) Due to",f.causeB+(f.intB?" · interval "+f.intB:"")],["(c) Underlying cause",f.causeC+(f.intC?" · interval "+f.intC:"")],["II Other significant conditions",f.part2],["Manner of death",f.manner],["Medico-legal case",f.mlc]])+'<p style="text-align:right;margin-top:36px">'+esc(f.certifiedBy||"")+(f.regNo?"<br><small>Reg. no "+esc(f.regNo)+"</small>":"")+'<br><small>Signature and seal of the certifying doctor</small></p></div>')});
 }
 
+
+// ================= SRK Bot + the hospital's own staff chat (floating button on every page) =================
+let BOT={open:false,tab:"bot",msgs:[],team:[],since:0,seen:0,busy:false,timer:null};
+try{BOT.msgs=JSON.parse(sessionStorage.getItem("srk_bot")||"[]");BOT.seen=+localStorage.getItem("srk_team_seen")||0}catch{}
+const botSave=()=>{try{sessionStorage.setItem("srk_bot",JSON.stringify(BOT.msgs.slice(-30)))}catch{}};
+const botFmt=(t)=>esc(t).replace(/\\*\\*(.+?)\\*\\*/g,"<b>$1</b>").replace(/^#+ /gm,"");
+function botInit(){if(window._bot)return;window._bot=1;
+ const b=document.createElement("button");b.id="srkb";b.title="SRK Bot and hospital chat";b.innerHTML='SRK<b id="srkn"></b>';b.onclick=()=>{BOT.open=!BOT.open;botDraw();if(BOT.open)botLoop()};document.body.appendChild(b);
+ const p=document.createElement("div");p.id="srkp";document.body.appendChild(p);botLoop()}
+async function botLoop(){clearTimeout(BOT.timer);if(!document.hidden)await teamPoll();BOT.timer=setTimeout(botLoop,BOT.open&&BOT.tab==="team"?5000:30000)}
+async function teamPoll(){try{const r=await api("/api/team/list",{since:BOT.since});if(r.messages.length){const have=new Set(BOT.team.map(x=>x.id));BOT.team=BOT.team.concat(r.messages.filter(x=>!have.has(x.id))).slice(-300);BOT.since=r.messages[r.messages.length-1].at;if(BOT.open&&BOT.tab==="team"&&!BOT.busy)botDraw()}botBadge()}catch{}}
+function botBadge(){if(BOT.open&&BOT.tab==="team"&&BOT.team.length){BOT.seen=BOT.team[BOT.team.length-1].at;try{localStorage.setItem("srk_team_seen",BOT.seen)}catch{}}
+ const n=BOT.team.filter(m=>m.at>BOT.seen&&m.by!==ME.name).length;const e=$("#srkn");if(e){e.textContent=n>99?"99+":n;e.style.display=n?"block":"none"}const t=$("#srkt");if(t)t.textContent=n?" ("+n+")":""}
+function botDraw(){const p=$("#srkp");if(!p)return;p.classList.toggle("on",BOT.open);if(!BOT.open){botBadge();return}
+ const team=BOT.tab==="team",cl=esc(CLIN.name||"your hospital");
+ const canDel=(m)=>m.id!=="tmp"&&(ME.role==="admin"||(m.by===ME.name&&!m.bot));
+ const list=team?(BOT.team.map(m=>{const mine=m.by===ME.name&&!m.bot;return '<div class="bm'+(mine?" me":m.bot?" bot":"")+'">'+(canDel(m)?'<button class="x" data-del="'+m.id+'" title="Delete">×</button>':"")+'<small>'+(m.bot?"🤖 SRK Bot":esc(m.by)+" · "+esc(ROLE[m.role]||m.role))+" · "+tm(m.at)+'</small>'+botFmt(m.text)+'</div>'}).join("")||'<div class="hint">This is the staff chat room for '+cl+'. Everyone with a staff login here can read it.<br>Start a message with <b>@SRK</b> to ask SRK Bot in the chat.</div>')
+  :(BOT.msgs.map(m=>'<div class="bm'+(m.role==="user"?" me":" bot")+'">'+(m.role==="user"?"":'<small>🤖 SRK Bot</small>')+botFmt(m.content)+'</div>').join("")||
+   '<div class="hint">Hello '+esc(ME.name||"")+', I am SRK Bot. Ask me about patient care, drugs, notes or how to use Rx Clinic. Only you can see this chat.</div><div class="sug">'+["IV paracetamol dose for a 50 kg adult","How do I admit a patient from OPD?","Write a referral letter to cardiology","Post-op orders after lap cholecystectomy","ICD-10 code for acute appendicitis"].map(x=>'<button data-sug="'+esc(x)+'">'+esc(x)+'</button>').join("")+'</div>');
+ p.innerHTML='<div class="sh"><b>🤖 SRK Bot</b>'+(!team&&BOT.msgs.length?'<button id="srkc" title="New chat" style="font-size:13px">New chat</button>':"")+'<button id="srkx" title="Close">×</button></div><div class="st"><button data-bt="bot" class="'+(team?"":"on")+'">SRK Bot</button><button data-bt="team" class="'+(team?"on":"")+'">Hospital chat<span id="srkt"></span></button></div>'+
+  '<div class="sm" id="srkm">'+list+(BOT.busy?'<div class="bm bot"><small>🤖 SRK Bot</small>Thinking…</div>':"")+'</div><div class="sf"><textarea id="srki" rows="2" placeholder="'+(team?"Message everyone at "+cl+" (@SRK to ask the bot)":"Ask SRK Bot…")+'"></textarea><button class="btn p" id="srks"'+(BOT.busy?" disabled":"")+'>Send</button></div>';
+ const m=$("#srkm");m.scrollTop=m.scrollHeight;botBadge();
+ $("#srkx").onclick=()=>{BOT.open=false;botDraw()};$("#srkc")&&($("#srkc").onclick=()=>{BOT.msgs=[];botSave();botDraw()});
+ $$("[data-bt]",p).forEach(b=>b.onclick=()=>{BOT.tab=b.dataset.bt;botDraw();if(BOT.tab==="team")botLoop()});
+ $$("[data-sug]",p).forEach(b=>b.onclick=()=>{$("#srki").value=b.dataset.sug;botSend()});
+ $$("[data-del]",p).forEach(b=>b.onclick=async()=>{try{await api("/api/team/delete",{id:b.dataset.del});BOT.team=BOT.team.filter(x=>x.id!==b.dataset.del);botDraw()}catch(e){toast(e.message)}});
+ const i=$("#srki");i.onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();botSend()}};$("#srks").onclick=botSend;if(window.innerWidth>560)i.focus();
+}
+async function botSend(){const i=$("#srki"),t=(i&&i.value||"").trim();if(!t||BOT.busy)return;
+ if(BOT.tab==="team"){BOT.busy=/@srk\\b/i.test(t);i.value="";BOT.team.push({id:"tmp",at:Date.now(),by:ME.name,role:ME.role,text:t});botDraw();
+  try{await api("/api/team/send",{text:t})}catch(e){toast(e.message)}BOT.team=BOT.team.filter(x=>x.id!=="tmp");BOT.busy=false;await teamPoll();botDraw();return}
+ BOT.msgs.push({role:"user",content:t});BOT.busy=true;botDraw();
+ try{const last=BOT.msgs.slice(-12),SEP="\\n<<<SRK-MSG>>>\\n";const g=await guardIn(last.map(m=>m.content).join(SEP));const parts=g.text.split(SEP);
+  const send=last.map((m,k)=>({role:m.role,content:parts.length===last.length?parts[k]:m.content}));
+  const r=await api("/api/bot/ask",{messages:send});BOT.msgs.push({role:"assistant",content:guardOut(r.reply,g)})}
+ catch(e){BOT.msgs.push({role:"assistant",content:"Sorry, I couldn't answer: "+e.message})}
+ BOT.busy=false;botSave();botDraw()}
+
 // ---------- routing ----------
 route=async function(){
  const h=location.hash;let m;
  try{await ensureMe()}catch(e){$("#app").innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}
+ botInit();
  if(has("templates")&&!TPL["General surgery"])Object.assign(TPL,SPEC);
  drawMenu();
  try{

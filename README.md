@@ -17,6 +17,7 @@ Video calls are built in, using the same engine as **SRK Meet** (LiveKit): the d
 - **Emergency (from Danphe EMR):** emergency register with Red / Yellow / Green / Black triage, vitals and GCS, medico-legal (MLC) flag, unknown patients, *AI first-hour plan* for the doctor, register the patient, admit straight to a bed, printable emergency record.
 - **General store (from Danphe EMR):** non-pharmacy items (linen, consumables, stationery, housekeeping…), receive and stock-count, low-stock alerts, requisitions from any department, issue or part-issue by the store keeper (Billing / Admin), stock ledger.
 - **Medical records (from Danphe EMR):** ICD-10 coding of every discharged admission (with *Suggest codes with AI*), MRD file number and outcome, birth register with a printable birth report, death register with a Form 4-style cause-of-death certificate (doctors only).
+- **SRK Bot and hospital chat:** a round **SRK** button on every HMIS screen (web and app). *SRK Bot* is a private AI assistant for each staff login (drug doses, notes, letters, how to use Rx Clinic); patient identifiers are removed before anything goes to the AI. *Hospital chat* is one shared chat room for everyone at the institution, with an unread count on the button; start a message with **@SRK** to have SRK Bot answer in the room. Messages are kept for 30 days; people can delete their own, and the admin can delete any.
 - **Plans:** Bronze, Silver, Gold, Platinum at ₹1,000 per doctor login per month (GST extra).
 
 ## How it fits together
