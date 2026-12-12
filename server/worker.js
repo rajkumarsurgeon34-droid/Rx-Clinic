@@ -395,6 +395,69 @@ async function ensureRoom(env, appt) {
 
 // ---------- OpenAI ----------
 
+// ================= chief complaints master list (Dr. M. Rajkumar's system-wise list; one list for check-in and HMIS) =================
+// sex / minAge / maxAge only decide what the patient sees at check-in; the doctor always sees every system.
+const CC_MASTER = [
+  {"id": "general", "icon": "🌡️", "name": "General / constitutional", "items": ["Fever", "Low-grade fever", "High-grade fever", "Intermittent fever", "Continuous fever", "Fever with chills and rigors", "Generalised weakness", "Fatigue", "Easy fatigability", "Malaise", "Loss of appetite", "Increased appetite", "Unintentional weight loss", "Weight gain", "Night sweats", "Generalised body pain", "Body ache", "Dehydration", "Generalised itching", "Swelling of body"]},
+  {"id": "cvs", "icon": "❤️", "name": "Cardiovascular (CVS)", "items": ["Chest pain", "Chest discomfort", "Chest heaviness", "Palpitations", "Breathlessness on exertion", "Breathlessness at rest", "Orthopnoea", "Paroxysmal nocturnal dyspnoea", "Bilateral pedal oedema", "Unilateral leg swelling", "Syncope", "Presyncope", "Giddiness", "Reduced exercise tolerance", "Easy fatigability", "Calf pain on walking (Claudication)", "Cold extremities", "Bluish discolouration of extremities"]},
+  {"id": "rs", "icon": "🫁", "name": "Respiratory", "items": ["Cough", "Dry cough", "Productive cough", "Chronic cough", "Haemoptysis", "Sputum production", "Breathlessness", "Wheezing", "Noisy breathing", "Chest tightness", "Chest pain on breathing", "Pleuritic chest pain", "Stridor", "Fever with cough", "Recurrent respiratory infections"]},
+  {"id": "git", "icon": "🍽️", "name": "Gastrointestinal (GIT)", "items": ["Abdominal pain", "Abdominal discomfort", "Abdominal distension", "Abdominal bloating", "Nausea", "Vomiting", "Persistent vomiting", "Haematemesis", "Dysphagia", "Odynophagia", "Heartburn", "Acid regurgitation", "Loss of appetite", "Early satiety", "Dyspepsia", "Excessive belching", "Excessive flatulence", "Constipation", "Diarrhoea", "Blood in stools", "Melena", "Mucus in stools", "Altered bowel habits", "Tenesmus", "Pain during defecation", "Jaundice", "Pruritus", "Clay-coloured stools", "Inability to pass stools", "Inability to pass flatus", "Lump in abdomen", "Anal pain", "Rectal bleeding", "Prolapse per rectum", "Perianal discharge", "Perianal itching", "Faecal incontinence"]},
+  {"id": "hbp", "icon": "🟤", "name": "Hepatobiliary and pancreatic", "items": ["Right upper abdominal pain", "Upper abdominal pain", "Jaundice", "Dark-coloured urine", "Pale stools", "Generalised itching", "Fever with jaundice", "Recurrent biliary colic", "Abdominal pain radiating to back", "Nausea and vomiting", "Abdominal distension", "Progressive abdominal enlargement", "Loss of appetite", "Unexplained weight loss"]},
+  {"id": "cns", "icon": "🧠", "name": "Central nervous system (CNS)", "items": ["Headache", "Severe headache", "Recurrent headache", "Giddiness", "Vertigo", "Loss of consciousness", "Seizures", "Convulsions", "Weakness of right upper limb", "Weakness of left upper limb", "Weakness of right lower limb", "Weakness of left lower limb", "Hemiparesis", "Hemiplegia", "Paraparesis", "Paraplegia", "Quadriparesis", "Quadriplegia", "Numbness", "Tingling sensation", "Loss of sensation", "Tremors", "Involuntary movements", "Difficulty walking", "Imbalance", "Memory impairment", "Confusion", "Altered sensorium", "Speech difficulty", "Slurring of speech", "Difficulty swallowing", "Facial deviation", "Facial weakness", "Double vision", "Blurring of vision", "Neck stiffness", "Back pain with neurological symptoms", "Loss of bladder or bowel control"]},
+  {"id": "pns", "icon": "✋", "name": "Peripheral nervous system (PNS)", "items": ["Tingling in hands", "Tingling in feet", "Numbness of hands", "Numbness of feet", "Burning feet", "Burning hands", "Muscle weakness", "Foot drop", "Wrist drop", "Muscle wasting", "Muscle cramps", "Neuropathic pain", "Radiating limb pain", "Reduced sensation", "Difficulty holding objects", "Difficulty climbing stairs", "Difficulty getting up from sitting position"]},
+  {"id": "msk", "icon": "🦴", "name": "Musculoskeletal", "items": ["Joint pain", "Joint swelling", "Joint stiffness", "Morning stiffness", "Multiple joint pain", "Muscle pain", "Muscle stiffness", "Muscle weakness", "Back pain", "Neck pain", "Shoulder pain", "Elbow pain", "Wrist pain", "Hand pain", "Hip pain", "Knee pain", "Ankle pain", "Foot pain", "Heel pain", "Difficulty walking", "Restricted joint movements", "Difficulty standing", "Difficulty climbing stairs", "Bone pain", "Joint deformity", "Joint instability"]},
+  {"id": "gu", "icon": "💧", "name": "Genitourinary (urinary)", "items": ["Burning micturition", "Increased urinary frequency", "Urinary urgency", "Nocturia", "Difficulty passing urine", "Hesitancy", "Poor urinary stream", "Dribbling of urine", "Incomplete bladder emptying", "Acute urinary retention", "Chronic urinary retention", "Haematuria", "Cloudy urine", "Foul-smelling urine", "Urinary incontinence", "Urinary leakage", "Reduced urine output", "Excessive urine output", "Anuria", "Flank pain", "Renal angle pain", "Suprapubic pain", "Recurrent urinary tract infections", "Urinary stones / stone passage", "Post-micturition dribbling"]},
+  {"id": "male", "icon": "🔹", "name": "Male reproductive", "items": ["Testicular pain", "Testicular swelling", "Scrotal swelling", "Scrotal pain", "Penile pain", "Penile swelling", "Penile discharge", "Urethral discharge", "Genital ulcers", "Genital itching", "Erectile dysfunction", "Premature ejaculation", "Delayed ejaculation", "Reduced libido", "Infertility", "Painful ejaculation", "Difficulty retracting foreskin", "Paraphimosis", "Groin swelling", "Groin pain"], "sex": "Male"},
+  {"id": "female", "icon": "🌸", "name": "Female reproductive / gynaecology", "items": ["Lower abdominal pain", "Pelvic pain", "Dysmenorrhoea", "Irregular menstruation", "Heavy menstrual bleeding", "Scanty menstruation", "Amenorrhoea", "Intermenstrual bleeding", "Postcoital bleeding", "Postmenopausal bleeding", "Vaginal discharge", "Foul-smelling vaginal discharge", "Vaginal itching", "Vaginal bleeding", "Dyspareunia", "Genital ulcers", "Vulval swelling", "Vulval pain", "Breast pain", "Breast lump", "Nipple discharge", "Infertility", "Pelvic heaviness", "Uterine prolapse", "Vaginal bulge", "Urinary leakage"], "sex": "Female"},
+  {"id": "obs", "icon": "🤰", "name": "Obstetric", "items": ["Missed menstrual period", "Positive pregnancy test", "Abdominal pain during pregnancy", "Vaginal bleeding during pregnancy", "Excessive vomiting during pregnancy", "Reduced fetal movements", "Absence of fetal movements", "Leaking per vaginum", "Watery vaginal discharge", "Labour pains", "Lower abdominal tightening", "Back pain during pregnancy", "Headache during pregnancy", "Blurring of vision during pregnancy", "Swelling of face and limbs", "Convulsions during pregnancy", "Postpartum bleeding", "Postpartum fever", "Breast engorgement", "Breast pain during lactation", "Difficulty breastfeeding"], "sex": "Female", "minAge": 12, "maxAge": 55},
+  {"id": "endo", "icon": "⚖️", "name": "Endocrine", "items": ["Excessive thirst (Polydipsia)", "Excessive urination (Polyuria)", "Excessive hunger (Polyphagia)", "Unexplained weight loss", "Unexplained weight gain", "Heat intolerance", "Cold intolerance", "Excessive sweating", "Palpitations", "Hand tremors", "Neck swelling", "Increased facial hair", "Hair loss", "Skin dryness", "Changes in menstrual cycle", "Delayed puberty", "Excessive fatigue", "Recurrent hypoglycaemic symptoms", "Non-healing wounds", "Increased pigmentation", "Sexual dysfunction"]},
+  {"id": "skin", "icon": "🩹", "name": "Dermatological", "items": ["Skin rash", "Itching (Pruritus)", "Skin redness", "Skin swelling", "Skin pigmentation", "Hypopigmented patches", "Depigmented patches", "Skin blisters", "Skin ulcers", "Non-healing wounds", "Skin infections", "Boils", "Abscess", "Furuncle", "Carbuncle", "Cellulitis", "Skin peeling", "Dry skin", "Excessive sweating", "Excessive hair loss", "Nail changes", "Hair changes", "Discoloured skin lesions", "Painful skin lesions", "Skin nodules", "Lumps under skin"]},
+  {"id": "ent", "icon": "👂", "name": "Ear, nose and throat (ENT)", "items": ["Ear pain", "Ear discharge", "Hearing loss", "Reduced hearing", "Tinnitus", "Vertigo", "Ear blockage", "Foreign body in ear", "Ear itching", "Nasal obstruction", "Nasal congestion", "Running nose", "Sneezing", "Epistaxis", "Loss of smell", "Reduced sense of smell", "Nasal discharge", "Facial pain", "Sinus pain", "Sore throat", "Difficulty swallowing", "Painful swallowing", "Hoarseness of voice", "Change in voice", "Loss of voice", "Throat irritation", "Foreign body sensation in throat", "Neck swelling", "Snoring", "Mouth breathing"]},
+  {"id": "eye", "icon": "👁️", "name": "Ophthalmology", "items": ["Eye pain", "Redness of eyes", "Blurring of vision", "Sudden loss of vision", "Gradual loss of vision", "Double vision", "Watering of eyes", "Eye discharge", "Itching of eyes", "Foreign body sensation", "Photophobia", "Floaters", "Flashes of light", "Eyelid swelling", "Drooping of eyelid", "Difficulty seeing at night", "Headache associated with visual symptoms", "Eye injury"]},
+  {"id": "haem", "icon": "🩸", "name": "Haematological and lymphatic", "items": ["Pallor", "Easy bruising", "Frequent bleeding", "Gum bleeding", "Nose bleeding", "Blood in urine", "Blood in stools", "Heavy menstrual bleeding", "Petechiae", "Purpura", "Enlarged lymph nodes", "Neck swelling", "Axillary swelling", "Groin swelling", "Recurrent infections", "Bone pain", "Unexplained fever", "Unexplained weight loss", "Night sweats"]},
+  {"id": "psy", "icon": "💭", "name": "Psychiatric", "items": ["Anxiety", "Excessive worry", "Panic attacks", "Depressed mood", "Loss of interest", "Irritability", "Mood swings", "Insomnia", "Excessive sleepiness", "Reduced sleep", "Excessive sleep", "Poor concentration", "Memory complaints", "Hallucinations", "Suspiciousness", "Abnormal behaviour", "Obsessive thoughts", "Compulsive behaviour", "Fear or phobias", "Suicidal thoughts", "Self-harm thoughts"]},
+  {"id": "dental", "icon": "🦷", "name": "Oral and dental", "items": ["Toothache", "Tooth sensitivity", "Bleeding gums", "Swollen gums", "Mouth ulcers", "Oral ulcers", "Oral bleeding", "Bad breath", "Difficulty chewing", "Difficulty opening mouth", "Jaw pain", "Jaw swelling", "Loose teeth", "Tooth decay", "Tongue pain", "Tongue ulcers", "Oral white patches", "Oral lumps", "Dry mouth", "Excessive salivation"]},
+  {"id": "pvs", "icon": "🦵", "name": "Peripheral vascular", "items": ["Leg pain while walking", "Leg pain at rest", "Calf pain", "Cold extremities", "Discolouration of limbs", "Non-healing leg ulcer", "Foot ulcer", "Varicose veins", "Prominent veins", "Leg swelling", "Sudden limb swelling", "Limb numbness", "Painful swollen veins", "Skin pigmentation around ankles", "Gangrenous changes", "Rest pain in lower limbs"]},
+  {"id": "breast", "icon": "🎗️", "name": "Breast and chest wall", "items": ["Breast lump", "Breast pain", "Breast swelling", "Nipple discharge", "Blood-stained nipple discharge", "Nipple retraction", "Skin changes over breast", "Breast ulceration", "Axillary lump", "Chest wall pain", "Chest wall swelling", "Chest wall lump", "Chest wall deformity"]},
+  {"id": "paed", "icon": "👶", "name": "Paediatric", "items": ["Fever", "Excessive crying", "Poor feeding", "Refusal to feed", "Vomiting", "Loose stools", "Constipation", "Abdominal distension", "Cough", "Difficulty breathing", "Wheezing", "Convulsions", "Delayed milestones", "Failure to thrive", "Poor weight gain", "Excessive sleepiness", "Irritability", "Reduced urine output", "Decreased activity", "Developmental regression", "Recurrent infections", "Skin rashes", "Jaundice", "Feeding difficulty", "Difficulty swallowing", "Limping", "Abnormal movements"], "maxAge": 12},
+  {"id": "trauma", "icon": "🚑", "name": "Trauma and emergency", "items": ["Road traffic accident", "Fall from height", "Fall on level ground", "Head injury", "Loss of consciousness following injury", "Blunt abdominal trauma", "Penetrating abdominal injury", "Chest injury", "Limb injury", "Suspected bone fracture", "Joint dislocation", "Open wound", "Laceration", "Incised wound", "Crush injury", "Burn injury", "Animal bite", "Dog bite", "Snake bite", "Insect bite", "Foreign body injury", "Poisoning", "Suspected drug overdose", "Electric shock", "Drowning / near drowning"]},
+  {"id": "sleep", "icon": "😴", "name": "Sleep-related", "items": ["Difficulty falling asleep", "Frequent awakening during sleep", "Early morning awakening", "Non-refreshing sleep", "Excessive daytime sleepiness", "Snoring", "Witnessed pauses in breathing during sleep", "Sleepwalking", "Nightmares", "Restless legs", "Abnormal sleep movements"]},
+  {"id": "allergy", "icon": "🤧", "name": "Allergy and immunology", "items": ["Recurrent sneezing", "Allergic rhinitis", "Skin allergy", "Urticaria", "Angioedema", "Recurrent swelling", "Food-related allergic symptoms", "Drug-related allergic symptoms", "Recurrent allergic conjunctivitis", "Recurrent infections", "Anaphylactic symptoms"]},
+  {"id": "pain", "icon": "⚡", "name": "Pain-related", "items": ["Acute pain", "Chronic pain", "Generalised pain", "Localised pain", "Recurrent pain", "Radiating pain", "Burning pain", "Colicky pain", "Sharp pain", "Dull aching pain", "Throbbing pain", "Night pain"]}
+];
+const CC_SYNONYMS = {"Diarrhoea": "loose stools, loose motions, motions", "Breathlessness": "shortness of breath, SOB, dyspnoea, difficulty breathing", "Breathlessness on exertion": "DOE, exertional dyspnoea", "Paroxysmal nocturnal dyspnoea": "PND", "Orthopnoea": "breathless lying flat", "Giddiness": "dizziness, lightheaded", "Vertigo": "spinning, room spinning", "Syncope": "fainting, blackout, LOC", "Haemoptysis": "blood in sputum, coughing blood", "Haematemesis": "blood vomiting, vomiting blood", "Melena": "black stools, tarry stools", "Dysphagia": "difficulty swallowing", "Odynophagia": "painful swallowing", "Burning micturition": "dysuria, burning urine", "Haematuria": "blood in urine", "Nocturia": "night urination", "Jaundice": "yellow eyes, icterus", "Pruritus": "itching", "Epistaxis": "nose bleed", "Bilateral pedal oedema": "leg swelling, ankle swelling, pedal edema", "Seizures": "fits, convulsions, epilepsy", "Hemiparesis": "stroke, one side weakness", "Altered sensorium": "confusion, drowsy", "Dysmenorrhoea": "painful periods", "Amenorrhoea": "no periods, missed periods", "Heavy menstrual bleeding": "menorrhagia", "Dyspareunia": "painful intercourse", "Insomnia": "no sleep, sleeplessness", "Depressed mood": "depression, sadness", "Urticaria": "hives", "Angioedema": "lip swelling, face swelling", "Tinnitus": "ringing in ears", "Photophobia": "light sensitivity", "Pallor": "anaemia, pale", "Abdominal pain": "stomach pain, tummy pain, belly pain", "Constipation": "hard stools", "Heartburn": "acidity, GERD, reflux", "Dyspepsia": "indigestion", "Polydipsia": "thirst", "Polyuria": "frequent urination", "Erectile dysfunction": "impotence", "Snake bite": "envenomation", "Poisoning": "OP poisoning, toxin", "Road traffic accident": "RTA, accident"};
+const CC_VERSION = (() => { let h = 0; const t = JSON.stringify(CC_MASTER); for (let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) | 0; return (h >>> 0).toString(36); })();
+
+// Translate the list into simple patient words once per language (AI), then keep it in the database.
+async function ccTranslated(env, lang) {
+  if (lang === "en") return null;
+  const key = lang + "-" + CC_VERSION;
+  const have = await getDoc(env, "cctrans", key);
+  if (have?.names && have?.items) return have;
+  const L = LANG_NAMES[lang];
+  const flat = [];
+  CC_MASTER.forEach((s) => s.items.forEach((t) => flat.push(t)));
+  const ask = async (list) => {
+    const r = await chatOpenAI(env, [
+      { role: "system", content: `You translate hospital check-in words for patients in India. Translate each English item into simple, everyday ${L} words that an ordinary patient with little schooling understands. Use the common spoken word, not textbook medical terms; keep a word in English only where people really say it in English. Keep the same order and the same number of items. Reply with ONLY JSON: {"t":["..."]}` },
+      { role: "user", content: JSON.stringify(list) },
+    ], true);
+    const t = r.json?.t;
+    if (!Array.isArray(t) || t.length !== list.length) throw new Error("bad translation");
+    return t.map((x, i) => clean(x, 120) || list[i]);
+  };
+  const chunks = [];
+  for (let i = 0; i < flat.length; i += 40) chunks.push(flat.slice(i, i + 40));
+  const res = await Promise.allSettled([ask(CC_MASTER.map((s) => s.name)), ...chunks.map(ask)]);
+  const ok = res.every((r) => r.status === "fulfilled");
+  const names = res[0].status === "fulfilled" ? res[0].value : CC_MASTER.map((s) => s.name);
+  const items = [];
+  res.slice(1).forEach((r, k) => (r.status === "fulfilled" ? r.value : chunks[k]).forEach((x) => items.push(x)));
+  const out = { names, items };
+  if (ok) await putDoc(env, "cctrans", key, out);
+  return out;
+}
+
 function botSystem(c, me) {
   return `You are SRK Bot, the AI assistant built into Rx Clinic at ${c.name || "this hospital"} in India, made by ShazVerse Technologies. ` +
     `You are talking with ${me.user.name || "a staff member"} (${me.role}). Help hospital staff with clinical questions, drug doses and interactions, guidelines, ` +
@@ -1408,6 +1471,17 @@ async function handle(request, env) {
       return json(r.json || {});
     }
 
+    case "/api/complaints/master": {
+      // Public, for the check-in tablet: the system-wise list with the patient's language beside the English.
+      const lang = Object.hasOwn(LANG_NAMES, String(body.lang)) ? body.lang : "en";
+      if (lang !== "en") await rateLimit(env, request, "ccmaster", 60, 60);
+      const tr = await ccTranslated(env, lang).catch(() => null);
+      let k = 0;
+      const systems = CC_MASTER.map((s, si) => ({ id: s.id, icon: s.icon, name: s.name, local: tr?.names?.[si] || s.name, sex: s.sex || "", minAge: s.minAge || 0, maxAge: s.maxAge || 0,
+        items: s.items.map((t) => ({ en: t, local: tr?.items?.[k++] || t, syn: CC_SYNONYMS[t] || "" })) }));
+      return json({ version: CC_VERSION, lang, systems });
+    }
+
     case "/api/checkin/finish": {
       if (!body.patientSession) await rateLimit(env, request, "checkin", 30, 60);
       const p = body.patient || {};
@@ -1440,6 +1514,9 @@ async function handle(request, env) {
       const id = crypto.randomUUID();
       const visit = {
         patient: { id: pid || "", name, age: clean(p.age, 3), sex: clean(p.sex, 10), phone }, lang, qa, caseSheet,
+        // complaints the patient ticked at check-in; the doctor verifies them in the Complaints tab
+        complaints: (Array.isArray(body.complaints) ? body.complaints : []).slice(0, 40).map((c) => ({ id: crypto.randomUUID(), kind: "cc", state: "Present", source: "check-in",
+          system: clean(c?.system, 60), complaint: clean(c?.complaint, 120) })).filter((c) => c.complaint),
         urgent: !!body.urgent, status: "waiting", token, date, createdAt: Date.now(), work: null, rx: null,
       };
       await putDoc(env, "visits", id, visit);
@@ -2265,6 +2342,28 @@ async function handle(request, env) {
       if (note.icd) v.icd = (v.icd || []).concat([{ text: note.icd, at: note.at, by: note.by }]).slice(-20);
       await putDoc(env, "visits", id, v);
       return json({ note });
+    }
+
+    case "/api/hmis/complaints": {
+      // Structured complaints + HOPI for a visit. Saving a draft clears the doctor's verification.
+      const me = await requireUser(env, body.session, ["doctor", "staff"]);
+      const v = await getDoc(env, "visits", String(body.visitId || ""));
+      if (!v) throw new HttpError(404, "Visit not found");
+      const STATES = ["Present", "Absent", "Not assessed"], F = ["duration", "durUnit", "onset", "course", "frequency", "severity", "site", "radiation", "character", "aggravating", "relieving", "associated", "notes"];
+      v.complaints = (Array.isArray(body.complaints) ? body.complaints : []).slice(0, 80).map((c) => {
+        const o = { id: clean(c.id, 40) || crypto.randomUUID(), kind: c.kind === "ros" ? "ros" : "cc", state: STATES.includes(c.state) ? c.state : "Not assessed",
+          source: c.source === "check-in" ? "check-in" : "doctor", system: clean(c.system, 60), complaint: clean(c.complaint, 120) };
+        if (o.kind === "cc") o.state = "Present";
+        F.forEach((f) => { if (c[f] !== undefined && c[f] !== "") o[f] = clean(c[f], f === "notes" ? 500 : 160); });
+        return o;
+      }).filter((c) => c.complaint);
+      v.hopi = clean(body.hopi, 4000);
+      if (body.verify) {
+        if (me.role !== "doctor") throw new HttpError(403, "Only a doctor can verify the complaints");
+        v.complaintsVerified = { by: me.user.name || "Doctor", at: Date.now() };
+      } else v.complaintsVerified = null;
+      await putDoc(env, "visits", String(body.visitId), v);
+      return json({ ok: true, verified: v.complaintsVerified });
     }
 
     case "/api/hmis/flags": {
@@ -3334,6 +3433,9 @@ td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle}tr
 .panel>h3 small{text-transform:none;letter-spacing:0;opacity:.85;font-weight:400}.panel table{min-width:0}.panel th{background:#f1f6f7;color:var(--muted);font-size:11px}.panel td{font-size:12.5px}.pb{padding:12px;display:grid;gap:10px}
 label.f{display:grid;gap:4px;font-size:12px;color:var(--muted);font-weight:600}label.f input,label.f select,label.f textarea{border:1px solid var(--line);border-radius:5px;padding:7px 9px;background:#fff;color:var(--fg);font-weight:400;font-size:13.5px;width:100%}
 .fr{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.ccc{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;background:var(--card)}.cch{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}.cch small,.ccr small{color:var(--muted)}.ccc .x,.ccr .x{margin-left:auto;border:0;background:none;font-size:18px;color:var(--muted);cursor:pointer}
+.ccr{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--line)}.ccr .f{margin:0}.seg{display:inline-flex}.seg button{border:1px solid var(--line);background:var(--card);padding:4px 10px;font-size:12.5px;cursor:pointer}.seg button:first-child{border-radius:6px 0 0 6px}.seg button:last-child{border-radius:0 6px 6px 0}.seg button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.sug2{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;max-height:240px;overflow:auto}.sug2 button{border:1px solid var(--line);background:var(--card);border-radius:999px;padding:5px 11px;font-size:13px;cursor:pointer}.sug2 small{color:var(--muted)}.sug2 .hint{color:var(--muted);font-size:12.5px}
 #srkb{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:60;width:58px;height:58px;border-radius:50%;border:0;background:var(--top);color:#fff;font:700 15px system-ui;box-shadow:0 6px 18px rgba(0,0,0,.25)}#srkb b{position:absolute;top:-4px;right:-4px;background:var(--red);color:#fff;border-radius:999px;font-size:11px;min-width:20px;padding:2px 5px;display:none}
 #srkp{position:fixed;right:16px;bottom:calc(84px + env(safe-area-inset-bottom));z-index:61;width:380px;max-width:calc(100vw - 24px);height:560px;max-height:calc(100vh - 110px);background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.25);display:none;flex-direction:column;overflow:hidden}
 #srkp.on{display:flex}#srkp .sh{background:var(--top);color:#fff;padding:10px 12px;display:flex;align-items:center;gap:8px}#srkp .sh b{flex:1;font-size:15px}#srkp .sh button{background:none;border:0;color:#fff;font-size:20px;line-height:1}
@@ -3419,7 +3521,7 @@ $("#q").onkeydown=async(e)=>{if(e.key!=="Enter")return;const q=e.target.value.tr
 // ---------- patient chart ----------
 let C=null,TAB="home",SUB="consult";
 async function chart(id,keepTab){
- try{C=await api("/api/hmis/chart",{visitId:id})}catch(e){$("#app").innerHTML='<div class="empty">'+esc(e.message)+' <button class="btn" onclick="location.hash=\\'\\'">Back</button></div>';return}
+ try{C=await api("/api/hmis/chart",{visitId:id});C.vid=id}catch(e){$("#app").innerHTML='<div class="empty">'+esc(e.message)+' <button class="btn" onclick="location.hash=\\'\\'">Back</button></div>';return}
  if(!ME.name){try{const m=await api("/api/me");ME={name:m.user?.name,role:m.role};$("#me").textContent=ME.name||"";$("#role").textContent=ROLE[ME.role]||ME.role}catch{}}
  if(!keepTab)TAB="home";drawChart();
 }
@@ -3432,17 +3534,75 @@ function drawChart(){
  '<h4>Vitals <button data-go="monitor" title="Add vitals">+</button></h4><div class="vit">'+[["temp","Body temp","°F"],["pulse","Pulse","/min"],["bp","Blood pressure",""],["rr","Resp. rate","/min"],["spo2","SpO₂","%"],["height","Height","cm"],["weight","Weight","kg"],["bmi","BMI",""]].map(([k,l,u])=>'<span>'+l+'</span><b class="'+(hi(k,vit[k])?"hi":"")+'">'+(vit[k]?esc(vit[k])+(u?" "+u:""):"–")+'</b>').join("")+'</div>'+
  '<h4>Allergy <button data-flag="allergy" title="Edit allergy">+</button></h4><p style="color:'+(C.flags.allergy?"var(--red)":"inherit")+'">'+esc(C.flags.allergy||"–")+'</p>'+
  '<h4>Remarks <button data-flag="remarks" title="Edit remarks">+</button></h4><p>'+esc(C.flags.remarks||"–")+'</p><div style="padding:8px 10px"><button class="btn" onclick="location.hash=\\'\\'">‹ All patients</button></div></aside>';
- const tabs=[["asmt","Assessment"],["home","Home"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"]];
+ const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["home","Home"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"]];
  $("#app").innerHTML='<div class="chart">'+side+'<section><div class="tabs">'+tabs.map(([k,l,i])=>'<button data-t="'+k+'" class="'+(TAB===k?"on":"")+'">'+ic(i||k)+l+'</button>').join("")+'</div><div id="pane"></div></section></div>';
  $$(".tabs button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;drawChart()});
  $$("[data-go]").forEach(b=>b.onclick=()=>{TAB=b.dataset.go;drawChart()});
  $$("[data-flag]").forEach(b=>b.onclick=async()=>{const k=b.dataset.flag;const pid=p.id||v.patient?.id;if(!pid)return toast("This patient has no Patient ID yet");
   const x=prompt2(k==="allergy"?"Allergies (drugs, food)":"Remarks",C.flags[k],async(val)=>{await api("/api/hmis/flags",{patientId:pid,[k]:val});C.flags[k]=val;drawChart();toast("Saved")})});
- ({asmt:paneAssessment,home:paneHome,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests}[TAB])();
+ ({asmt:paneAssessment,cc:paneComplaints,home:paneHome,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests}[TAB])();
 }
 function prompt2(title,val,onOk){const m=document.createElement("div");m.className="modal";m.innerHTML='<div><h3 style="margin-top:0">'+esc(title)+'</h3><textarea id="pv" rows="4" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:8px">'+esc(val||"")+'</textarea><div class="acts" style="margin-top:10px"><button class="btn" id="pc">Cancel</button><button class="btn p" id="po">Save</button></div></div>';
  document.body.appendChild(m);$("#pc",m).onclick=()=>m.remove();$("#po",m).onclick=async()=>{try{await onOk($("#pv",m).value);m.remove()}catch(e){toast(e.message)}}}
 const panel=(title,head,rows,empty="No data available",extra="")=>'<div class="panel"><h3>'+title+extra+'</h3><table><thead><tr>'+head.map(h=>'<th>'+h+'</th>').join("")+'</tr></thead><tbody>'+(rows.length?rows.join(""):'<tr><td colspan="'+head.length+'" class="empty">'+empty+'</td></tr>')+'</tbody></table></div>';
+
+// ---------- chief complaints: system-wise, per-complaint details, review of systems, HOPI, doctor verification ----------
+let CCM=null,CCS=null;
+const CCF={onset:["","Sudden","Gradual","Acute"],course:["","Progressive","Regressive","Intermittent","Static"],severity:["","Mild","Moderate","Severe"],durUnit:["days","hours","weeks","months","years"]};
+const CCD={hours:1/24,days:1,weeks:7,months:30,years:365};
+const ccDays=c=>(parseFloat(c.duration)||0)*(CCD[c.durUnit||"days"]||1);
+const ccUid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+const ccIn=(c,f,l,a)=>'<label class="f">'+l+'<input data-f="'+f+'" value="'+esc(c[f]||"")+'" '+(a||"")+'></label>';
+const ccSel=(c,f,l)=>'<label class="f">'+l+'<select data-f="'+f+'">'+CCF[f].map(o=>'<option value="'+o+'"'+((c[f]||CCF[f][0])===o?" selected":"")+'>'+(o||"–")+'</option>').join("")+'</select></label>';
+const ccSrc=c=>'<span class="pill '+(c.source==="check-in"?"amb":"gry")+'">'+(c.source==="check-in"?"Patient ticked at check-in":"Added by doctor")+'</span>';
+const ccCard=c=>'<div class="ccc" data-id="'+c.id+'"><div class="cch"><b>'+esc(c.complaint)+'</b><small>'+esc(c.system||"Custom")+'</small>'+ccSrc(c)+'<button class="x" data-rm title="Remove">×</button></div>'+
+ '<div class="fr">'+ccIn(c,"duration","Duration",'type="number" min="0" step="any" style="max-width:90px"')+ccSel(c,"durUnit","Unit")+ccSel(c,"onset","Onset")+ccSel(c,"course","Course")+ccIn(c,"frequency","Frequency")+ccSel(c,"severity","Severity")+'</div>'+
+ '<div class="fr">'+ccIn(c,"site","Site")+ccIn(c,"radiation","Radiation")+ccIn(c,"character","Character")+'</div>'+
+ '<div class="fr">'+ccIn(c,"aggravating","Aggravating factors")+ccIn(c,"relieving","Relieving factors")+ccIn(c,"associated","Associated symptoms")+'</div>'+ccIn(c,"notes","Additional notes")+'</div>';
+const rosRow=c=>'<div class="ccr" data-id="'+c.id+'"><b>'+esc(c.complaint)+'</b><small>'+esc(c.system||"Custom")+'</small><span class="seg">'+["Present","Absent","Not assessed"].map(s=>'<button data-st="'+s+'" class="'+((c.state||"Not assessed")===s?"on":"")+'">'+s+'</button>').join("")+'</span>'+
+ (c.state==="Present"?ccIn(c,"duration","Duration",'type="number" min="0" step="any" style="max-width:80px"')+ccSel(c,"durUnit","Unit")+ccIn(c,"notes","Notes"):"")+'<button class="x" data-rm title="Remove">×</button></div>';
+async function paneComplaints(){
+ if(!CCM){$("#pane").innerHTML='<div class="empty">Loading the complaints list…</div>';try{CCM=(await api("/api/complaints/master",{lang:"en"})).systems}catch(e){$("#pane").innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}}
+ if(!CCS||CCS.vid!==C.vid)CCS={vid:C.vid,list:JSON.parse(JSON.stringify(C.visit.complaints||[])),hopi:C.visit.hopi||"",dirty:false,q:"",sys:"",kind:"cc"};
+ drawCC();
+}
+function ccSearch(){const q=CCS.q.trim().toLowerCase(),out=[];
+ CCM.forEach((s,si)=>{if(CCS.sys!==""&&String(si)!==CCS.sys)return;s.items.forEach((it,ii)=>{if(!q||(it.en+" "+it.syn).toLowerCase().includes(q))out.push([si,ii])})});
+ return (q||CCS.sys!=="")?out.slice(0,80):[]}
+function drawCC(){
+ const L=CCS.list,cc=L.filter(c=>c.kind!=="ros").sort((a,b)=>ccDays(b)-ccDays(a)),ros=L.filter(c=>c.kind==="ros"),ver=C.visit.complaintsVerified,R=ccSearch();
+ $("#pane").innerHTML='<div class="panel"><h3>Add complaints <small>search by name or synonym, or pick a system</small></h3><div class="pb"><div class="fr">'+
+  '<label class="f">Search<input id="ccq" value="'+esc(CCS.q)+'" placeholder="e.g. chest pain, PND, loose stools"></label>'+
+  '<label class="f">System<select id="ccs"><option value="">All systems</option>'+CCM.map((s,i)=>'<option value="'+i+'"'+(CCS.sys===String(i)?" selected":"")+'>'+esc(s.icon+" "+s.name)+'</option>').join("")+'</select></label>'+
+  '<label class="f">Add as<select id="cck"><option value="cc"'+(CCS.kind==="cc"?" selected":"")+'>Chief complaint</option><option value="ros"'+(CCS.kind==="ros"?" selected":"")+'>Review of systems</option></select></label></div>'+
+  '<div class="sug2">'+R.map(([si,ii])=>{const it=CCM[si].items[ii];const have=L.some(c=>c.complaint===it.en&&(c.kind||"cc")===CCS.kind);return '<button data-add="'+si+":"+ii+'"'+(have?' disabled style="opacity:.45"':"")+'>'+esc(it.en)+(CCS.sys===""?' <small>'+esc(CCM[si].name)+'</small>':"")+'</button>'}).join("")+(R.length===0&&CCS.q?'<span class="hint">No match. Add it as a custom complaint below.</span>':"")+'</div>'+
+  '<div class="fr"><label class="f">Custom complaint<input id="ccx" placeholder="A complaint not in the list"></label><button class="btn" id="ccxa" style="align-self:end">Add</button></div></div></div>'+
+ '<div class="panel"><h3>Chief complaints <small>patient-reported symptoms · arranged oldest first by duration</small></h3><div class="pb">'+(cc.length?cc.map(ccCard).join(""):'<div class="empty">No chief complaints yet</div>')+'</div></div>'+
+ '<div class="panel"><h3>Review of systems <small>kept separate from chief complaints · nothing is taken as absent unless marked Absent</small></h3><div class="pb">'+(ros.length?ros.map(rosRow).join(""):'<div class="empty">Nothing reviewed yet. Choose "Add as: Review of systems" above.</div>')+'</div></div>'+
+ '<div class="panel"><h3>History of presenting illness (HOPI)</h3><div class="pb"><textarea id="cch" rows="8" style="width:100%">'+esc(CCS.hopi)+'</textarea>'+(isDoc()?'<div class="acts" style="margin-top:8px"><button class="btn" id="ccg">Generate HOPI from the complaints</button></div>':"")+'</div></div>'+
+ '<div class="panel"><div class="pb" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">'+(ver&&!CCS.dirty?'<span class="pill grn">Verified by '+esc(ver.by)+' · '+tm(ver.at)+'</span>':'<span class="pill amb">Not verified by a doctor</span>')+'<span style="flex:1"></span><button class="btn" id="ccsave">Save draft</button>'+(isDoc()?'<button class="btn p" id="ccv">Verify and finalise</button>':"")+'</div></div>';
+ const find=el=>CCS.list.find(c=>c.id===el.closest("[data-id]").dataset.id);
+ const q=$("#ccq");q.oninput=()=>{CCS.q=q.value;const p=q.selectionStart;drawCC();const n=$("#ccq");n.focus();n.setSelectionRange(p,p)};
+ $("#ccs").onchange=e=>{CCS.sys=e.target.value;drawCC()};$("#cck").onchange=e=>{CCS.kind=e.target.value;drawCC()};
+ const add=(system,complaint)=>{CCS.list.push({id:ccUid(),kind:CCS.kind,state:CCS.kind==="cc"?"Present":"Not assessed",source:"doctor",system,complaint});CCS.dirty=true;drawCC()};
+ $$("[data-add]").forEach(b=>b.onclick=()=>{const [si,ii]=b.dataset.add.split(":").map(Number);add(CCM[si].name,CCM[si].items[ii].en)});
+ $("#ccxa").onclick=()=>{const t=$("#ccx").value.trim();if(t)add("Custom",t)};
+ $$("#pane [data-f]").forEach(i=>{const upd=()=>{const c=find(i);c[i.dataset.f]=i.value;CCS.dirty=true};i.oninput=upd;i.onchange=()=>{upd();if(i.dataset.f==="duration"||i.dataset.f==="durUnit")drawCC()}});
+ $$("[data-st]").forEach(b=>b.onclick=()=>{find(b).state=b.dataset.st;CCS.dirty=true;drawCC()});
+ $$("#pane [data-rm]").forEach(b=>b.onclick=()=>{const c=find(b);CCS.list=CCS.list.filter(x=>x!==c);CCS.dirty=true;drawCC()});
+ $("#cch").oninput=e=>{CCS.hopi=e.target.value;CCS.dirty=true};
+ const save=async(verify)=>{
+  if(verify){const cc2=CCS.list.filter(c=>c.kind!=="ros");if(!cc2.length)return toast("Add at least one chief complaint");const nd=cc2.filter(c=>!c.duration);if(nd.length)return toast("Add the duration for: "+nd.map(c=>c.complaint).join(", "));if(!CCS.hopi.trim())return toast("Write or generate the HOPI first")}
+  try{const r=await api("/api/hmis/complaints",{visitId:C.vid,complaints:CCS.list,hopi:CCS.hopi,verify:!!verify});C.visit.complaints=JSON.parse(JSON.stringify(CCS.list));C.visit.hopi=CCS.hopi;C.visit.complaintsVerified=r.verified;CCS.dirty=false;toast(verify?"Verified and saved":"Draft saved");drawCC()}catch(e){toast(e.message)}};
+ $("#ccsave").onclick=()=>save(false);$("#ccv")&&($("#ccv").onclick=()=>save(true));
+ $("#ccg")&&($("#ccg").onclick=async()=>{const cc2=CCS.list.filter(c=>c.kind!=="ros").sort((a,b)=>ccDays(b)-ccDays(a));if(!cc2.length)return toast("Add the chief complaints first");
+  const b=$("#ccg");b.disabled=true;b.textContent="Writing…";const p=C.patient||C.visit.patient||{};
+  const det=cc2.map(c=>{const o={complaint:c.complaint,system:c.system,duration:c.duration?c.duration+" "+(c.durUnit||"days"):"not recorded"};["onset","course","frequency","severity","site","radiation","character","aggravating","relieving","associated","notes"].forEach(f=>{if(c[f])o[f]=c[f]});return o});
+  const ros=CCS.list.filter(c=>c.kind==="ros");
+  try{const j=await aiJson("Write the History of Presenting Illness (HOPI) for an Indian hospital case sheet, in English clinical prose. Patient: "+(p.age||"?")+" years, "+(p.sex||"")+". Chief complaints, oldest first, with only the details recorded: "+JSON.stringify(det)+". Review of systems marked Present: "+(ros.filter(c=>c.state==="Present").map(c=>c.complaint).join(", ")||"none")+". Marked Absent: "+(ros.filter(c=>c.state==="Absent").map(c=>c.complaint).join(", ")||"none")+". Rules: tell the story in time order from the oldest complaint; use only the details given and never invent durations, findings or negatives; mention negative history only for items marked Absent; anything not listed was not assessed, so say nothing about it. Reply with ONLY JSON: {\\"hopi\\":\\"...\\"}");
+   if(j.hopi){CCS.hopi=j.hopi;CCS.dirty=true;drawCC();toast("HOPI written. Check and edit it before verifying.")}}catch(e){toast(e.message)}
+  const b2=$("#ccg");if(b2){b2.disabled=false;b2.textContent="Generate HOPI from the complaints"}});
+}
 
 function paneHome(){
  const H=C.history,v=C.visit;
