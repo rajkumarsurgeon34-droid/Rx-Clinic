@@ -395,6 +395,14 @@ async function ensureRoom(env, appt) {
 
 // ---------- OpenAI ----------
 
+function botSystem(c, me) {
+  return `You are SRK Bot, the AI assistant built into Rx Clinic at ${c.name || "this hospital"} in India, made by ShazVerse Technologies. ` +
+    `You are talking with ${me.user.name || "a staff member"} (${me.role}). Help hospital staff with clinical questions, drug doses and interactions, guidelines, ` +
+    `nursing care, writing notes, letters and messages, and how to use Rx Clinic (OPD, case sheets, beds and inpatients, theatre, pharmacy, lab and scans, billing, insurance, ` +
+    `home care, emergency, general store, medical records and ICD-10 coding). Follow Indian practice: generic drug names, metric units, INR. ` +
+    `Be accurate and brief; say so when you are not sure. For decisions about a patient, the treating doctor decides. ` +
+    `Write plain text in short paragraphs or simple lists, no tables. Never ask for or repeat Aadhaar, phone numbers or other identifiers.`;
+}
 const DOCTOR_SYSTEM = "You assist qualified doctors in an Indian hospital. The doctor makes every decision. Be accurate and concise.";
 
 async function askOpenAI(env, prompt, wantJson, system = DOCTOR_SYSTEM, known = []) {
@@ -2803,6 +2811,53 @@ async function handle(request, env) {
     }
 
     // ----- AI (OpenAI), for the doctor's tools -----
+    // ----- SRK Bot (AI assistant for every staff login) and the hospital's own staff chat room -----
+    case "/api/bot/ask": {
+      const me = await requireUser(env, body.session, STAFF_ROLES);
+      await rateLimit(env, request, "bot", 60, 10);
+      const msgs = (Array.isArray(body.messages) ? body.messages : []).slice(-12)
+        .map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: clean(m.content, 4000) })).filter((m) => m.content);
+      if (!msgs.length || msgs[msgs.length - 1].role !== "user") throw new HttpError(400, "Type a question");
+      const r = await chatOpenAI(env, [{ role: "system", content: botSystem(await clinicInfo(env), me) }, ...msgs], false);
+      return json({ reply: String(r.text || "").trim() || "Sorry, I have no answer. Please try again." });
+    }
+
+    case "/api/team/list": {
+      await requireUser(env, body.session, STAFF_ROLES);
+      const since = Math.max(Number(body.since) || 0, Date.now() - 30 * 864e5);
+      const list = (await listDocs(env, "teamchat", "json_extract(data, '$.at') > ?", [since])).sort((a, b) => a.at - b.at).slice(-200);
+      return json({ messages: list });
+    }
+
+    case "/api/team/send": {
+      const me = await requireUser(env, body.session, STAFF_ROLES);
+      await rateLimit(env, request, "team", 120, 10);
+      const text = clean(body.text, 2000);
+      if (!text) throw new HttpError(400, "Type a message");
+      await putDoc(env, "teamchat", crypto.randomUUID(), { at: Date.now(), by: me.user.name || me.role, role: me.role, uid: me.uid, text });
+      if (/@srk\b/i.test(text)) {
+        const recent = (await listDocs(env, "teamchat", "json_extract(data, '$.at') > ?", [Date.now() - 864e5])).sort((a, b) => a.at - b.at).slice(-12);
+        const conv = recent.map((m) => ({ role: m.bot ? "assistant" : "user", content: m.bot ? m.text : `${m.by} (${m.role}): ${m.text}` }));
+        let reply;
+        try {
+          const r = await chatOpenAI(env, [{ role: "system", content: botSystem(await clinicInfo(env), me) + " You are in the hospital's shared staff chat that everyone can read. Answer the latest message that mentions @SRK, addressing that person by name." }, ...conv], false);
+          reply = String(r.text || "").trim() || "Sorry, I have no answer.";
+        } catch (e) { reply = "I couldn't answer just now (" + (e.message || "AI error") + ")."; }
+        await putDoc(env, "teamchat", crypto.randomUUID(), { at: Date.now(), by: "SRK Bot", role: "bot", bot: true, text: clean(reply, 6000) });
+      }
+      return json({ ok: true });
+    }
+
+    case "/api/team/delete": {
+      const me = await requireUser(env, body.session, STAFF_ROLES);
+      const id = String(body.id || "");
+      const m = await getDoc(env, "teamchat", id);
+      if (!m) throw new HttpError(404, "Message not found");
+      if (me.role !== "admin" && m.uid !== me.uid) throw new HttpError(403, "You can delete only your own messages");
+      await (await db(env)).prepare("DELETE FROM docs WHERE coll = 'teamchat' AND id = ?").bind(id).run();
+      return json({ ok: true });
+    }
+
     case "/api/ai": {
       await requireStaff(env, body.session, ["doctor"]);
       const prompt = clean(body.prompt, 60000);
@@ -3279,7 +3334,16 @@ td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle}tr
 .panel>h3 small{text-transform:none;letter-spacing:0;opacity:.85;font-weight:400}.panel table{min-width:0}.panel th{background:#f1f6f7;color:var(--muted);font-size:11px}.panel td{font-size:12.5px}.pb{padding:12px;display:grid;gap:10px}
 label.f{display:grid;gap:4px;font-size:12px;color:var(--muted);font-weight:600}label.f input,label.f select,label.f textarea{border:1px solid var(--line);border-radius:5px;padding:7px 9px;background:#fff;color:var(--fg);font-weight:400;font-size:13.5px;width:100%}
 .fr{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
-.cks{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px}.cks label{display:flex;gap:5px;align-items:center}.cks b{width:100%;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:4px}
+#srkb{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:60;width:58px;height:58px;border-radius:50%;border:0;background:var(--top);color:#fff;font:700 15px system-ui;box-shadow:0 6px 18px rgba(0,0,0,.25)}#srkb b{position:absolute;top:-4px;right:-4px;background:var(--red);color:#fff;border-radius:999px;font-size:11px;min-width:20px;padding:2px 5px;display:none}
+#srkp{position:fixed;right:16px;bottom:calc(84px + env(safe-area-inset-bottom));z-index:61;width:380px;max-width:calc(100vw - 24px);height:560px;max-height:calc(100vh - 110px);background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.25);display:none;flex-direction:column;overflow:hidden}
+#srkp.on{display:flex}#srkp .sh{background:var(--top);color:#fff;padding:10px 12px;display:flex;align-items:center;gap:8px}#srkp .sh b{flex:1;font-size:15px}#srkp .sh button{background:none;border:0;color:#fff;font-size:20px;line-height:1}
+#srkp .st{display:flex;border-bottom:1px solid var(--line)}#srkp .st button{flex:1;border:0;background:none;padding:9px;font-weight:600;color:var(--muted);border-bottom:2px solid transparent}#srkp .st button.on{color:var(--accent);border-color:var(--accent)}
+#srkp .sm{flex:1;overflow:auto;padding:10px;display:flex;flex-direction:column;gap:8px;background:var(--bg)}#srkp .bm{max-width:85%;padding:8px 10px;border-radius:12px;background:var(--card);border:1px solid var(--line);white-space:pre-wrap;word-wrap:break-word;font-size:13.5px}
+#srkp .bm.me{align-self:flex-end;background:var(--soft);border-color:#bfe3dc}#srkp .bm.bot{border-color:#c9d8f0;background:#eef4fd}#srkp .bm small{display:block;color:var(--muted);font-size:11px;margin-bottom:2px}#srkp .bm .x{float:right;border:0;background:none;color:var(--muted);cursor:pointer;margin-left:6px}
+#srkp .sf{display:flex;gap:6px;padding:8px;border-top:1px solid var(--line)}#srkp textarea{flex:1;resize:none;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:14px}#srkp .sf .btn{align-self:flex-end}
+#srkp .sug{display:flex;flex-wrap:wrap;gap:6px}#srkp .sug button{border:1px solid var(--line);background:var(--card);border-radius:999px;padding:5px 10px;font-size:12.5px}#srkp .hint{font-size:12px;color:var(--muted);text-align:center}
+@media (max-width:560px){#srkp{right:0;left:0;bottom:0;width:100vw;max-width:100vw;height:100%;max-height:100%;border-radius:0}}@media print{#srkb,#srkp{display:none!important}}
+.ckd{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:6px 0;background:var(--card)}.ckd summary{cursor:pointer;font-weight:600;font-size:13.5px;padding:4px 0}.ckd[open] summary{margin-bottom:6px}.ckn{color:var(--accent);font-weight:600;font-size:12px;margin-left:6px}.cks{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px}.cks label{display:flex;gap:5px;align-items:center}.cks b{width:100%;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:4px}
 .acts{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
 .note{border:1px solid var(--line);border-radius:6px;padding:10px;font-size:13px}.note h5{margin:0 0 4px;font-size:13px}.note .m{color:var(--muted);font-size:12px}.note dl{margin:6px 0 0;display:grid;grid-template-columns:160px 1fr;gap:3px 10px}.note dt{color:var(--muted)}.note dd{margin:0;white-space:pre-wrap}
 .slots{display:flex;flex-wrap:wrap;gap:6px}.slots button{border:1px solid var(--line);background:#fff;border-radius:5px;padding:5px 9px;font-size:12.5px}.slots button.on{background:var(--head);color:#fff;border-color:var(--head)}.slots button:disabled{opacity:.35}
@@ -3393,10 +3457,35 @@ function paneHome(){
  panel("Notes history",["Date","Notes","Doctor"],notes)+panel("Prescription history",["Date","Medicine","Frequency","Days"],rx.slice(0,15))+panel("Certificates & letters",["Date","Document","Doctor"],svc)+'</div>';
 }
 
+// ---------- symptoms and signs by system (OPD assessment checklists; tap a heading to open it) ----------
+const SYMPTOMS=[
+ ["Symptoms · General",["Fever","Chills / rigors","Night sweats","Fatigue","Generalised weakness","Weight loss","Weight gain","Loss of appetite","Body ache"],1],
+ ["Symptoms · Cardiovascular",["Chest pain","Palpitations","Breathlessness on exertion","Orthopnoea","PND","Leg swelling","Syncope / fainting","Claudication"],1],
+ ["Symptoms · Respiratory",["Cough","Sputum","Haemoptysis","Breathlessness","Wheeze","Pleuritic chest pain","Noisy breathing","Snoring"],1],
+ ["Symptoms · Gastrointestinal",["Abdominal pain","Nausea","Vomiting","Haematemesis","Dysphagia","Heartburn","Bloating","Diarrhoea","Constipation","Altered bowel habit","Bleeding per rectum","Malena","Jaundice","Abdominal distension","Lump in abdomen","Pain / swelling at anus"],1],
+ ["Symptoms · Genitourinary",["Burning micturition","Frequency","Urgency","Nocturia","Haematuria","Hesitancy / poor stream","Retention of urine","Incontinence","Flank pain","Scrotal swelling","Urethral discharge","Vaginal discharge"],1],
+ ["Symptoms · Nervous system",["Headache","Giddiness / vertigo","Seizures","Limb weakness","Numbness / tingling","Altered sensorium","Speech difficulty","Facial deviation","Tremor","Memory loss","Unsteady gait"],1],
+ ["Symptoms · Musculoskeletal",["Joint pain","Joint swelling","Morning stiffness","Back pain","Neck pain","Muscle pain","Restricted movement","Deformity"],1],
+ ["Symptoms · Skin",["Rash","Itching","Ulcer / non-healing wound","Swelling / lump","Hair loss","Nail changes","Discoloration"],1],
+ ["Symptoms · ENT and eye",["Ear pain","Ear discharge","Hearing loss","Tinnitus","Nasal block","Epistaxis","Sore throat","Hoarseness","Red eye","Blurred vision","Eye pain","Watering of eye"],1],
+ ["Symptoms · Endocrine",["Polyuria","Polydipsia","Polyphagia","Heat intolerance","Cold intolerance","Neck swelling","Excess sweating"],1],
+ ["Symptoms · Breast and women's health",["Breast lump","Breast pain","Nipple discharge","Irregular periods","Heavy periods","Missed period","Post-menopausal bleeding","Pelvic pain","White discharge"],1],
+ ["Symptoms · Mental health",["Low mood","Anxiety","Sleep disturbance","Irritability","Hallucinations","Thoughts of self-harm"],1],
+];
+const SIGNS=[
+ ["General examination",["Conscious","Oriented","Well built and nourished","Febrile","Pallor","Icterus","Cyanosis","Clubbing","Koilonychia","Lymphadenopathy","Pedal oedema","Dehydration","Raised JVP","Thyroid enlargement"]],
+ ["Signs · Cardiovascular",["S1 S2 heard","Murmur","Irregular rhythm","Tachycardia","Bradycardia","Gallop (S3 / S4)","Pericardial rub","Displaced apex","Weak / absent peripheral pulses","Varicose veins"],1],
+ ["Signs · Respiratory",["B/L air entry equal","Decreased air entry","Wheeze / rhonchi","Crepitations","Bronchial breathing","Dull on percussion","Hyper-resonance","Tracheal shift","Accessory muscle use","Chest indrawing"],1],
+ ["Signs · Abdomen",["Soft, non-tender","Tenderness","Guarding","Rigidity","Rebound tenderness","Distension","Visible peristalsis","Hepatomegaly","Splenomegaly","Palpable mass","Free fluid / shifting dullness","Bowel sounds present","Bowel sounds absent","Hernial orifices free","Renal angle tenderness","PR: normal"],1],
+ ["Signs · Nervous system",["No focal deficit","Altered sensorium","Neck stiffness","Motor weakness","Sensory loss","Brisk reflexes","Plantar extensor","Cranial nerve palsy","Cerebellar signs","Abnormal gait"],1],
+ ["Signs · Musculoskeletal",["Joint swelling","Joint tenderness","Local warmth","Deformity","Restricted range of movement","Crepitus","Spinal tenderness","Muscle wasting"],1],
+ ["Signs · Skin and wound",["Rash","Ulcer","Cellulitis","Abscess","Healed scar","Petechiae / purpura","Pressure sore","Wound infection"],1],
+ ["Signs · Breast and genitalia",["Breast lump","Axillary nodes","Hydrocele","Inguinal hernia","Testes normal","Per speculum normal"],1],
+];
 // ---------- assessment templates ----------
 const TPL={
  "OPD assessment":{f:[["cc","Chief complaints",3],["hpi","History of present illness",4],["past","Past history (medical, surgical)",2],["drug","Drug history",2],["family","Family history",1],["social","Social history",1]],
-  ck:[["Individual history",["Smoker","Alcohol","Tobacco chewing","Vegetarian","Mixed diet","Sleep normal","Bowel normal","Bladder normal"]],["General examination",["Conscious","Oriented","Pallor","Icterus","Cyanosis","Clubbing","Lymphadenopathy","Pedal oedema"]],["Systems",["CVS: S1 S2 heard","RS: B/L air entry equal","P/A: soft, non-tender","CNS: no focal deficit"]]],
+  ck:[["Individual history",["Smoker","Alcohol","Tobacco chewing","Vegetarian","Mixed diet","Sleep normal","Bowel normal","Bladder normal"]]].concat(SYMPTOMS,SIGNS),
   f2:[["local","Local examination",3],["impression","Clinical impression",2],["plan","Plan",3]]},
  "Doctor's progress note":{f:[["subj","Subjective",2],["obj","Objective / examination",3],["assess","Assessment",2],["plan","Plan",3]],ck:[],f2:[]},
  "Pre-anaesthetic check":{f:[["airway","Airway (Mallampati, mouth opening, neck)",2],["cvsrs","Cardio-respiratory",2],["inv","Investigations reviewed",2]],ck:[["Risk",["ASA I","ASA II","ASA III","ASA IV","Difficult airway","NBM confirmed","Consent taken"]]],f2:[["plan","Anaesthesia plan",2]]},
@@ -3409,10 +3498,11 @@ function paneAssessment(){
  const pre={cc:(cs.chiefComplaints||[]).map(c=>c.complaint+(c.duration?" – "+c.duration:"")).join("; "),hpi:cs.hpi||"",past:[cs.past?.medical,cs.past?.surgical].filter(Boolean).join("; "),drug:cs.past?.drugs||"",family:cs.family||"",social:[cs.habits?.smoking,cs.habits?.alcohol].filter(Boolean).join("; "),dx:v.rx?.dx||"",meds:((v.rx&&v.rx.items)||[]).map(i=>[i.form,i.generic,i.strength,i.dose,i.frequency,i.timing,i.duration].filter(Boolean).join(" ")).join("\\n")};
  const fld=([k,l,r])=>'<label class="f">'+l+'<textarea name="'+k+'" rows="'+r+'">'+esc(pre[k]||"")+'</textarea></label>';
  $("#pane").innerHTML='<div class="panel"><h3>Assessment <small>Choose a template; the check-in answers are filled in.</small></h3><div class="pb"><div class="fr"><label class="f">Template<select id="tp">'+Object.keys(TPL).map(k=>'<option'+(k===TP?" selected":"")+'>'+k+'</option>').join("")+'</select></label><label class="f">Diagnosis / ICD-10 (optional)<input id="icd" placeholder="e.g. K30 Functional dyspepsia"></label></div>'+
- t.f.map(fld).join("")+t.ck.map(([g,items])=>'<div class="cks"><b>'+g+'</b>'+items.map(x=>'<label><input type="checkbox" data-g="'+esc(g)+'" value="'+esc(x)+'">'+esc(x)+'</label>').join("")+'</div>').join("")+t.f2.map(fld).join("")+
+ t.f.map(fld).join("")+t.ck.map(([g,items,fold])=>{const box=items.map(x=>'<label><input type="checkbox" data-g="'+esc(g)+'" value="'+esc(x)+'">'+esc(x)+'</label>').join("");return fold?'<details class="ckd"><summary>'+esc(g)+' <span class="ckn"></span></summary><div class="cks">'+box+'</div></details>':'<div class="cks"><b>'+g+'</b>'+box+'</div>'}).join("")+t.f2.map(fld).join("")+
  '<div class="acts"><button class="btn" onclick="window.print()">Print</button><button class="btn p" id="sv">Save note</button></div></div></div><h3 style="margin:16px 0 8px;font-size:14px">Saved notes</h3><div style="display:grid;gap:8px">'+
  ((v.notes||[]).slice().reverse().map(n=>'<div class="note"><h5>'+esc(n.template)+'</h5><div class="m">'+tm(n.at)+' · '+esc(n.by)+(n.icd?" · "+esc(n.icd):"")+'</div><dl>'+Object.entries(n.fields).filter(([,x])=>x&&x.length).map(([k,x])=>'<dt>'+esc(k)+'</dt><dd>'+esc(Array.isArray(x)?x.join(", "):x)+'</dd>').join("")+'</dl></div>').join("")||'<div class="empty">No notes yet.</div>')+'</div>';
  $("#tp").onchange=(e)=>{TP=e.target.value;paneAssessment()};
+ $$("#pane details.ckd").forEach(d=>d.onchange=()=>{const n=$$("input:checked",d).length;$(".ckn",d).textContent=n?n+" ticked":""});
  $("#sv").onclick=async()=>{const fields={};const labels={};[...t.f,...t.f2].forEach(([k,l])=>labels[k]=l);
   $$("#pane textarea").forEach(x=>{if(x.value.trim())fields[labels[x.name]||x.name]=x.value.trim()});
   t.ck.forEach(([g])=>{const on=$$('#pane input[data-g="'+g+'"]:checked').map(x=>x.value);if(on.length)fields[g]=on});
@@ -4177,10 +4267,49 @@ function deathForm(x){const v=x||{};const ro=!isDoc();
  $("#dp",m)&&($("#dp",m).onclick=()=>{const f=readForm($("#df",m));modal('<div class="rep">'+head()+'<h3 style="text-align:center">Medical certificate of cause of death · '+esc(v.no)+'</h3><p style="text-align:center"><small>Hospital in-patient death (Form 4 style) · for the Registrar of Births and Deaths</small></p>'+row2([["Name of deceased",f.name+(v.patientId?" · "+v.patientId:"")],["Age / sex",[f.age,f.sex].filter(Boolean).join(" / ")],["Father / husband",f.relative],["Address",f.address],["Date and time of death",dt(f.date)+" "+f.time],["Place",f.place+(f.ipNo?" · "+f.ipNo:"")],["I (a) Immediate cause",f.causeA+(f.intA?" · interval "+f.intA:"")],["(b) Due to",f.causeB+(f.intB?" · interval "+f.intB:"")],["(c) Underlying cause",f.causeC+(f.intC?" · interval "+f.intC:"")],["II Other significant conditions",f.part2],["Manner of death",f.manner],["Medico-legal case",f.mlc]])+'<p style="text-align:right;margin-top:36px">'+esc(f.certifiedBy||"")+(f.regNo?"<br><small>Reg. no "+esc(f.regNo)+"</small>":"")+'<br><small>Signature and seal of the certifying doctor</small></p></div>')});
 }
 
+
+// ================= SRK Bot + the hospital's own staff chat (floating button on every page) =================
+let BOT={open:false,tab:"bot",msgs:[],team:[],since:0,seen:0,busy:false,timer:null};
+try{BOT.msgs=JSON.parse(sessionStorage.getItem("srk_bot")||"[]");BOT.seen=+localStorage.getItem("srk_team_seen")||0}catch{}
+const botSave=()=>{try{sessionStorage.setItem("srk_bot",JSON.stringify(BOT.msgs.slice(-30)))}catch{}};
+const botFmt=(t)=>esc(t).replace(/\\*\\*(.+?)\\*\\*/g,"<b>$1</b>").replace(/^#+ /gm,"");
+function botInit(){if(window._bot)return;window._bot=1;
+ const b=document.createElement("button");b.id="srkb";b.title="SRK Bot and hospital chat";b.innerHTML='SRK<b id="srkn"></b>';b.onclick=()=>{BOT.open=!BOT.open;botDraw();if(BOT.open)botLoop()};document.body.appendChild(b);
+ const p=document.createElement("div");p.id="srkp";document.body.appendChild(p);botLoop()}
+async function botLoop(){clearTimeout(BOT.timer);if(!document.hidden)await teamPoll();BOT.timer=setTimeout(botLoop,BOT.open&&BOT.tab==="team"?5000:30000)}
+async function teamPoll(){try{const r=await api("/api/team/list",{since:BOT.since});if(r.messages.length){const have=new Set(BOT.team.map(x=>x.id));BOT.team=BOT.team.concat(r.messages.filter(x=>!have.has(x.id))).slice(-300);BOT.since=r.messages[r.messages.length-1].at;if(BOT.open&&BOT.tab==="team"&&!BOT.busy)botDraw()}botBadge()}catch{}}
+function botBadge(){if(BOT.open&&BOT.tab==="team"&&BOT.team.length){BOT.seen=BOT.team[BOT.team.length-1].at;try{localStorage.setItem("srk_team_seen",BOT.seen)}catch{}}
+ const n=BOT.team.filter(m=>m.at>BOT.seen&&m.by!==ME.name).length;const e=$("#srkn");if(e){e.textContent=n>99?"99+":n;e.style.display=n?"block":"none"}const t=$("#srkt");if(t)t.textContent=n?" ("+n+")":""}
+function botDraw(){const p=$("#srkp");if(!p)return;p.classList.toggle("on",BOT.open);if(!BOT.open){botBadge();return}
+ const team=BOT.tab==="team",cl=esc(CLIN.name||"your hospital");
+ const canDel=(m)=>m.id!=="tmp"&&(ME.role==="admin"||(m.by===ME.name&&!m.bot));
+ const list=team?(BOT.team.map(m=>{const mine=m.by===ME.name&&!m.bot;return '<div class="bm'+(mine?" me":m.bot?" bot":"")+'">'+(canDel(m)?'<button class="x" data-del="'+m.id+'" title="Delete">×</button>':"")+'<small>'+(m.bot?"🤖 SRK Bot":esc(m.by)+" · "+esc(ROLE[m.role]||m.role))+" · "+tm(m.at)+'</small>'+botFmt(m.text)+'</div>'}).join("")||'<div class="hint">This is the staff chat room for '+cl+'. Everyone with a staff login here can read it.<br>Start a message with <b>@SRK</b> to ask SRK Bot in the chat.</div>')
+  :(BOT.msgs.map(m=>'<div class="bm'+(m.role==="user"?" me":" bot")+'">'+(m.role==="user"?"":'<small>🤖 SRK Bot</small>')+botFmt(m.content)+'</div>').join("")||
+   '<div class="hint">Hello '+esc(ME.name||"")+', I am SRK Bot. Ask me about patient care, drugs, notes or how to use Rx Clinic. Only you can see this chat.</div><div class="sug">'+["IV paracetamol dose for a 50 kg adult","How do I admit a patient from OPD?","Write a referral letter to cardiology","Post-op orders after lap cholecystectomy","ICD-10 code for acute appendicitis"].map(x=>'<button data-sug="'+esc(x)+'">'+esc(x)+'</button>').join("")+'</div>');
+ p.innerHTML='<div class="sh"><b>🤖 SRK Bot</b>'+(!team&&BOT.msgs.length?'<button id="srkc" title="New chat" style="font-size:13px">New chat</button>':"")+'<button id="srkx" title="Close">×</button></div><div class="st"><button data-bt="bot" class="'+(team?"":"on")+'">SRK Bot</button><button data-bt="team" class="'+(team?"on":"")+'">Hospital chat<span id="srkt"></span></button></div>'+
+  '<div class="sm" id="srkm">'+list+(BOT.busy?'<div class="bm bot"><small>🤖 SRK Bot</small>Thinking…</div>':"")+'</div><div class="sf"><textarea id="srki" rows="2" placeholder="'+(team?"Message everyone at "+cl+" (@SRK to ask the bot)":"Ask SRK Bot…")+'"></textarea><button class="btn p" id="srks"'+(BOT.busy?" disabled":"")+'>Send</button></div>';
+ const m=$("#srkm");m.scrollTop=m.scrollHeight;botBadge();
+ $("#srkx").onclick=()=>{BOT.open=false;botDraw()};$("#srkc")&&($("#srkc").onclick=()=>{BOT.msgs=[];botSave();botDraw()});
+ $$("[data-bt]",p).forEach(b=>b.onclick=()=>{BOT.tab=b.dataset.bt;botDraw();if(BOT.tab==="team")botLoop()});
+ $$("[data-sug]",p).forEach(b=>b.onclick=()=>{$("#srki").value=b.dataset.sug;botSend()});
+ $$("[data-del]",p).forEach(b=>b.onclick=async()=>{try{await api("/api/team/delete",{id:b.dataset.del});BOT.team=BOT.team.filter(x=>x.id!==b.dataset.del);botDraw()}catch(e){toast(e.message)}});
+ const i=$("#srki");i.onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();botSend()}};$("#srks").onclick=botSend;if(window.innerWidth>560)i.focus();
+}
+async function botSend(){const i=$("#srki"),t=(i&&i.value||"").trim();if(!t||BOT.busy)return;
+ if(BOT.tab==="team"){BOT.busy=/@srk\\b/i.test(t);i.value="";BOT.team.push({id:"tmp",at:Date.now(),by:ME.name,role:ME.role,text:t});botDraw();
+  try{await api("/api/team/send",{text:t})}catch(e){toast(e.message)}BOT.team=BOT.team.filter(x=>x.id!=="tmp");BOT.busy=false;await teamPoll();botDraw();return}
+ BOT.msgs.push({role:"user",content:t});BOT.busy=true;botDraw();
+ try{const last=BOT.msgs.slice(-12),SEP="\\n<<<SRK-MSG>>>\\n";const g=await guardIn(last.map(m=>m.content).join(SEP));const parts=g.text.split(SEP);
+  const send=last.map((m,k)=>({role:m.role,content:parts.length===last.length?parts[k]:m.content}));
+  const r=await api("/api/bot/ask",{messages:send});BOT.msgs.push({role:"assistant",content:guardOut(r.reply,g)})}
+ catch(e){BOT.msgs.push({role:"assistant",content:"Sorry, I couldn't answer: "+e.message})}
+ BOT.busy=false;botSave();botDraw()}
+
 // ---------- routing ----------
 route=async function(){
  const h=location.hash;let m;
  try{await ensureMe()}catch(e){$("#app").innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}
+ botInit();
  if(has("templates")&&!TPL["General surgery"])Object.assign(TPL,SPEC);
  drawMenu();
  try{
