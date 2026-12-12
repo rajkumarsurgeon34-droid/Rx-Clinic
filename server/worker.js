@@ -3433,6 +3433,7 @@ td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle}tr
 .panel>h3 small{text-transform:none;letter-spacing:0;opacity:.85;font-weight:400}.panel table{min-width:0}.panel th{background:#f1f6f7;color:var(--muted);font-size:11px}.panel td{font-size:12.5px}.pb{padding:12px;display:grid;gap:10px}
 label.f{display:grid;gap:4px;font-size:12px;color:var(--muted);font-weight:600}label.f input,label.f select,label.f textarea{border:1px solid var(--line);border-radius:5px;padding:7px 9px;background:#fff;color:var(--fg);font-weight:400;font-size:13.5px;width:100%}
 .fr{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.aibox{border:1px solid #c9d8f0;background:#eef4fd;border-radius:10px;padding:10px 12px;margin:8px 0}.aibox h4{margin:2px 0 6px;font-size:16px}.aibox small{color:var(--muted)}.aibox ul{margin:4px 0 6px 18px;padding:0}.aibox p{margin:4px 0}
 .ccc{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;background:var(--card)}.cch{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}.cch small,.ccr small{color:var(--muted)}.ccc .x,.ccr .x{margin-left:auto;border:0;background:none;font-size:18px;color:var(--muted);cursor:pointer}
 .ccr{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--line)}.ccr .f{margin:0}.seg{display:inline-flex}.seg button{border:1px solid var(--line);background:var(--card);padding:4px 10px;font-size:12.5px;cursor:pointer}.seg button:first-child{border-radius:6px 0 0 6px}.seg button:last-child{border-radius:0 6px 6px 0}.seg button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 .sug2{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;max-height:240px;overflow:auto}.sug2 button{border:1px solid var(--line);background:var(--card);border-radius:999px;padding:5px 11px;font-size:13px;cursor:pointer}.sug2 small{color:var(--muted)}.sug2 .hint{color:var(--muted);font-size:12.5px}
@@ -3534,13 +3535,13 @@ function drawChart(){
  '<h4>Vitals <button data-go="monitor" title="Add vitals">+</button></h4><div class="vit">'+[["temp","Body temp","°F"],["pulse","Pulse","/min"],["bp","Blood pressure",""],["rr","Resp. rate","/min"],["spo2","SpO₂","%"],["height","Height","cm"],["weight","Weight","kg"],["bmi","BMI",""]].map(([k,l,u])=>'<span>'+l+'</span><b class="'+(hi(k,vit[k])?"hi":"")+'">'+(vit[k]?esc(vit[k])+(u?" "+u:""):"–")+'</b>').join("")+'</div>'+
  '<h4>Allergy <button data-flag="allergy" title="Edit allergy">+</button></h4><p style="color:'+(C.flags.allergy?"var(--red)":"inherit")+'">'+esc(C.flags.allergy||"–")+'</p>'+
  '<h4>Remarks <button data-flag="remarks" title="Edit remarks">+</button></h4><p>'+esc(C.flags.remarks||"–")+'</p><div style="padding:8px 10px"><button class="btn" onclick="location.hash=\\'\\'">‹ All patients</button></div></aside>';
- const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["home","Home"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"]];
+ const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["home","Home"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"]];
  $("#app").innerHTML='<div class="chart">'+side+'<section><div class="tabs">'+tabs.map(([k,l,i])=>'<button data-t="'+k+'" class="'+(TAB===k?"on":"")+'">'+ic(i||k)+l+'</button>').join("")+'</div><div id="pane"></div></section></div>';
  $$(".tabs button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;drawChart()});
  $$("[data-go]").forEach(b=>b.onclick=()=>{TAB=b.dataset.go;drawChart()});
  $$("[data-flag]").forEach(b=>b.onclick=async()=>{const k=b.dataset.flag;const pid=p.id||v.patient?.id;if(!pid)return toast("This patient has no Patient ID yet");
   const x=prompt2(k==="allergy"?"Allergies (drugs, food)":"Remarks",C.flags[k],async(val)=>{await api("/api/hmis/flags",{patientId:pid,[k]:val});C.flags[k]=val;drawChart();toast("Saved")})});
- ({asmt:paneAssessment,cc:paneComplaints,home:paneHome,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests}[TAB])();
+ ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,home:paneHome,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests}[TAB])();
 }
 function prompt2(title,val,onOk){const m=document.createElement("div");m.className="modal";m.innerHTML='<div><h3 style="margin-top:0">'+esc(title)+'</h3><textarea id="pv" rows="4" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:8px">'+esc(val||"")+'</textarea><div class="acts" style="margin-top:10px"><button class="btn" id="pc">Cancel</button><button class="btn p" id="po">Save</button></div></div>';
  document.body.appendChild(m);$("#pc",m).onclick=()=>m.remove();$("#po",m).onclick=async()=>{try{await onOk($("#pv",m).value);m.remove()}catch(e){toast(e.message)}}}
@@ -3715,6 +3716,73 @@ async function paneOrders(){
 
 // ---------- medicines ----------
 let STOCK=null;
+// ---------- AI support: investigations, provisional + differential diagnosis, treatment and prescription suggestions ----------
+let AIS=null;
+function aiCase(full){const v=C.visit,p=C.patient||v.patient||{},cs=v.caseSheet||{},vit=latestVitals(),W=v.work||{};
+ const cc=(v.complaints||[]).filter(c=>c.kind!=="ros"),ros=(v.complaints||[]).filter(c=>c.kind==="ros"&&c.state!=="Not assessed");
+ const L=["Patient: "+(p.age||"?")+" years, "+(p.sex||"")+". (Name withheld.)"];
+ L.push("Chief complaints: "+(cc.length?cc.map(c=>c.complaint+" for "+(c.duration?c.duration+" "+(c.durUnit||"days"):"unknown duration")+["onset","course","severity","site","radiation","character","aggravating","relieving","associated"].filter(f=>c[f]).map(f=>"; "+f+": "+c[f]).join("")).join(" | "):(cs.chiefComplaints||[]).map(c=>c.complaint+" for "+(c.duration||"?")).join("; ")||"not recorded"));
+ if(ros.length)L.push("Review of systems: "+ros.map(c=>c.complaint+" "+c.state.toLowerCase()).join("; "));
+ L.push("HOPI: "+(v.hopi||cs.hpi||"not written"));
+ const past=cs.past||{},h=cs.habits||{};
+ L.push("Past medical: "+(past.medical||"")+". Past surgical: "+(past.surgical||"")+". Current drugs: "+(past.drugs||"")+". Drug allergies: "+([past.allergies,C.flags.allergy].filter(Boolean).join("; ")||"none recorded"));
+ L.push("Habits: smoking "+(h.smoking||"?")+"; alcohol "+(h.alcohol||"?")+"; tobacco "+(h.tobacco||"?")+". Family: "+(cs.family||"")+". Menstrual/obstetric: "+(cs.menstrualObstetric||""));
+ L.push("Vitals: BP "+(vit.bp||"?")+", pulse "+(vit.pulse||"?")+", temp "+(vit.temp||"?")+" F, SpO2 "+(vit.spo2||"?")+"%, RR "+(vit.rr||"?")+", RBS "+(vit.rbs||"?")+", weight "+(vit.weight||"?")+" kg");
+ const n=(v.notes||[]).slice(-1)[0];L.push("Examination (latest note): "+(n?Object.entries(n.fields).filter(([,x])=>x&&x.length).map(([k,x])=>k+": "+(Array.isArray(x)?x.join(", "):x)).join("; "):"not entered"));
+ if(full){L.push("Provisional diagnosis: "+(AIS.dx||W.provisional||"not set"));L.push("Investigations ordered: "+(C.orders.map(o=>o.test+" ("+o.status+")").join(", ")||"none"));
+  const res=C.orders.filter(o=>o.status==="reported").map(o=>o.test+": "+(o.result||o.impression||o.findings||"reported")).join("; ");L.push("Results: "+(res||"none yet"))}
+ return L.join("\\n")}
+async function paneAI(){
+ if(!STOCK){try{STOCK=(await api("/api/pharmacy/stock")).stock}catch{STOCK=[]}}
+ const W=C.visit.work||{};
+ if(!AIS||AIS.vid!==C.visit.id)AIS={vid:C.visit.id,a:W.assessment||null,t:W.treatment||null,dx:W.finalDx||W.provisional||C.visit.rx?.dx||"",busy:"",tick:new Set(),med:new Set()};
+ drawAI()}
+function drawAI(){const a=AIS.a,t=AIS.t,isD=isDoc();
+ const li=x=>(x||[]).filter(Boolean).map(s=>'<li>'+esc(s)+'</li>').join("");
+ const lk={high:"red",moderate:"amb",low:"gry"};
+ let h='<div class="panel"><h3>AI support <small>suggestions for the doctor to check · nothing is ordered or prescribed until you choose it</small></h3><div class="pb"><details><summary style="cursor:pointer;color:var(--muted);font-size:13px">Case the AI will read (from Complaints, HOPI, case sheet, vitals and your latest note)</summary><pre style="white-space:pre-wrap;font-size:12.5px;background:var(--bg);padding:8px;border-radius:6px">'+esc(aiCase(true))+'</pre></details></div></div>';
+ h+='<div class="panel"><h3>1 · Investigations and diagnosis</h3><div class="pb">'+(isD?'<button class="btn p" id="ai1"'+(AIS.busy?" disabled":"")+'>'+(AIS.busy==="a"?"Thinking…":a?"Suggest again":"Suggest investigations and diagnosis")+'</button>':'<div class="empty">Only a doctor can ask for AI suggestions.</div>');
+ if(a){h+=(a.summary?'<p><b>'+esc(a.summary)+'</b></p>':"")+((a.redFlags||[]).filter(Boolean).length?'<p style="color:var(--red)"><b>Red flags:</b> '+esc(a.redFlags.join("; "))+'</p>':"")+((a.examineFor||[]).filter(Boolean).length?'<p><b>Look for:</b> '+esc(a.examineFor.join("; "))+'</p>':"");
+  if(a.provisional)h+='<div class="aibox"><small>Provisional diagnosis</small><h4>'+esc(a.provisional.diagnosis)+'</h4><p>'+esc(a.provisional.justification||"")+'</p>'+(isD?'<button class="btn" data-usedx="'+esc(a.provisional.diagnosis)+'">Use as provisional diagnosis</button>':"")+'</div>';
+  h+='<h4 style="margin:12px 0 6px">Differential diagnosis</h4>'+(a.differentials||[]).map((d,i)=>'<div class="aibox"><span class="pill '+(lk[d.likelihood]||"")+'">'+esc(d.likelihood||"")+'</span> <b>'+(i+1)+'. '+esc(d.diagnosis)+'</b>'+((d.for||[]).length?'<div><small>For:</small><ul>'+li(d.for)+'</ul></div>':"")+((d.against||[]).length?'<div><small>Against:</small><ul>'+li(d.against)+'</ul></div>':"")+(isD?'<button class="btn" data-usedx="'+esc(d.diagnosis)+'">Use this</button>':"")+'</div>').join("");
+  h+='<h4 style="margin:12px 0 6px">Suggested investigations <small>tick and order</small></h4><table><thead><tr><th></th><th>Test</th><th>Priority</th><th>Why</th></tr></thead><tbody>'+(a.investigations||[]).map((x,i)=>{const done=C.orders.some(o=>o.test.toLowerCase()===String(x.name).toLowerCase());return '<tr><td><input type="checkbox" data-inv="'+i+'"'+(done?" disabled checked":AIS.tick.has(i)?" checked":"")+'></td><td>'+esc(x.name)+(done?' <span class="pill grn">ordered</span>':"")+'</td><td><span class="pill '+(x.priority==="essential"?"amb":"gry")+'">'+esc(x.priority||"")+'</span></td><td>'+esc(x.reason||"")+'</td></tr>'}).join("")+'</tbody></table>'+(isD?'<div class="acts" style="margin-top:8px"><button class="btn p" id="aio">Order ticked tests</button></div>':"")}
+ h+='</div></div>';
+ h+='<div class="panel"><h3>2 · Treatment and prescription</h3><div class="pb"><label class="f">Working diagnosis for treatment<input id="aidx" value="'+esc(AIS.dx)+'" placeholder="Provisional or final diagnosis"></label>'+(isD?'<button class="btn p" id="ai2"'+(AIS.busy?" disabled":"")+'>'+(AIS.busy==="t"?"Thinking…":t?"Suggest again":"Suggest treatment")+'</button>':"");
+ if(t){h+='<p><b>Approach:</b> '+esc(t.approach||"")+'</p>';const s=t.surgical||{};
+  if(s.recommended)h+='<div class="aibox"><small>Surgical management · '+esc(s.urgency||"")+'</small><h4>'+esc(s.procedure)+'</h4>'+(s.indication?'<p><b>Indication:</b> '+esc(s.indication)+'</p>':"")+((s.preop||[]).length?'<p><b>Pre-op:</b> '+esc(s.preop.join("; "))+'</p>':"")+'<p>'+esc(s.justification||"")+'</p></div>';
+  if((t.cautions||[]).filter(Boolean).length)h+='<p style="color:var(--amber)"><b>Cautions:</b> '+esc(t.cautions.join("; "))+'</p>';
+  h+='<h4 style="margin:12px 0 6px">Medicines <small>generic · dose · frequency · food · duration</small></h4><div style="overflow:auto"><table style="min-width:820px"><thead><tr><th></th><th>Medicine</th><th>Dose</th><th>Frequency</th><th>Food</th><th>Duration</th><th>Why</th><th>Stock</th></tr></thead><tbody>'+(t.medicines||[]).map((m,i)=>{const st=STOCK.find(x=>x.generic&&m.generic&&(x.stock||0)>0&&(m.generic.toLowerCase().includes(x.generic.toLowerCase())||x.generic.toLowerCase().includes(m.generic.toLowerCase())));return '<tr><td><input type="checkbox" data-med="'+i+'"'+(AIS.med.has(i)?" checked":"")+'></td><td><b>'+esc([m.form,m.generic,m.strength].filter(Boolean).join(" "))+'</b>'+(m.instructions?'<br><small>'+esc(m.instructions)+'</small>':"")+'</td><td>'+esc(m.dose||"")+'</td><td>'+esc(m.frequency||"")+'</td><td>'+esc(m.timing||"")+'</td><td>'+esc(m.duration||"")+'</td><td><small>'+esc(m.reason||"")+'</small></td><td>'+(st?'<span class="pill grn">In stock</span>':'<span class="pill gry">Not in stock</span>')+'</td></tr>'}).join("")+'</tbody></table></div>';
+  if((t.advice||[]).length)h+='<h4 style="margin:12px 0 6px">Advice</h4><ul>'+t.advice.map(x=>'<li>'+esc(x.text||x)+(x.why?' <small>('+esc(x.why)+')</small>':"")+'</li>').join("")+'</ul>';
+  if(t.physio?.needed)h+='<p><b>Physiotherapy:</b> '+esc(t.physio.reason||"")+'</p>';if(t.psych?.needed)h+='<p><b>Psychologist:</b> '+esc(t.psych.reason||"")+'</p>';
+  if(t.reviewInDays)h+='<p><b>Review in '+esc(t.reviewInDays)+' days</b> '+esc(t.reviewReason||"")+'</p>';
+  if(isD)h+='<div class="acts"><button class="btn p" id="aim">Add ticked medicines, advice and review to the prescription</button></div>'}
+ h+='</div></div><p style="color:var(--muted);font-size:12px">AI suggestions are for a qualified doctor to verify. Check doses against the patient\\'s age, weight, kidney and liver function, pregnancy and allergies.</p>';
+ $("#pane").innerHTML=h;
+ const W=()=>Object.assign({},C.visit.work||{});
+ const saveWork=async(w)=>{C.visit.work=w;try{await api("/api/doctor/visit/save",{id:C.visit.id,patch:{work:w}})}catch(e){toast(e.message)}};
+ $("#ai1")&&($("#ai1").onclick=async()=>{AIS.busy="a";drawAI();
+  try{const r=await aiJson("You are a clinical decision-support assistant for a qualified doctor (general surgery / general medicine OPD in India). The doctor makes every decision; give reasoning they can check.\\n"+aiCase(false)+"\\nSuggest focused investigations, a ranked differential diagnosis and a provisional diagnosis, based on this case; say when a key fact is missing. Prefer investigations available in a typical Indian clinic or district hospital.\\nReply with ONLY this JSON: {\\"summary\\":\\"one-line clinical summary\\",\\"redFlags\\":[\\"\\"],\\"examineFor\\":[\\"signs to check\\"],\\"differentials\\":[{\\"diagnosis\\":\\"\\",\\"likelihood\\":\\"high|moderate|low\\",\\"for\\":[\\"\\"],\\"against\\":[\\"\\"]}],\\"provisional\\":{\\"diagnosis\\":\\"\\",\\"justification\\":\\"\\"},\\"investigations\\":[{\\"name\\":\\"\\",\\"priority\\":\\"essential|optional\\",\\"reason\\":\\"\\"}]}\\nGive 3-5 differentials, most likely first.");
+   AIS.a=r;AIS.tick=new Set((r.investigations||[]).map((x,i)=>x.priority==="essential"?i:-1).filter(i=>i>=0));if(!AIS.dx&&r.provisional)AIS.dx=r.provisional.diagnosis;const w=W();w.assessment=r;await saveWork(w)}catch(e){toast(e.message)}
+  AIS.busy="";drawAI()});
+ $$("[data-usedx]").forEach(b=>b.onclick=async()=>{AIS.dx=b.dataset.usedx;const w=W();w.provisional=AIS.dx;await saveWork(w);toast("Provisional diagnosis: "+AIS.dx);drawAI()});
+ $$("[data-inv]").forEach(c=>c.onchange=()=>{const i=+c.dataset.inv;c.checked?AIS.tick.add(i):AIS.tick.delete(i)});
+ $$("[data-med]").forEach(c=>c.onchange=()=>{const i=+c.dataset.med;c.checked?AIS.med.add(i):AIS.med.delete(i)});
+ $("#aidx")&&($("#aidx").oninput=e=>{AIS.dx=e.target.value});
+ $("#aio")&&($("#aio").onclick=async()=>{const tests=[...AIS.tick].map(i=>a.investigations[i]?.name).filter(n=>n&&!C.orders.some(o=>o.test.toLowerCase()===n.toLowerCase()));if(!tests.length)return toast("Tick at least one test");
+  try{const r=await api("/api/orders/create",{visitId:C.visit.id,tests});toast(r.created+" test(s) sent to lab and diagnostics");AIS.tick.clear();await chart(C.visit.id,true)}catch(e){toast(e.message)}});
+ $("#ai2")&&($("#ai2").onclick=async()=>{if(!AIS.dx.trim())return toast("Enter the working diagnosis first");AIS.busy="t";drawAI();
+  const stock=STOCK.filter(s=>(s.stock||0)>0).slice(0,150).map(s=>[s.generic,s.strength,s.form?"("+s.form+")":""].filter(Boolean).join(" ")+" | "+s.stock).join("; ")||"not available";
+  try{const r=await aiJson("You are a clinical decision-support assistant for a qualified doctor in an Indian OPD (general surgery and general medicine). Suggest management for the doctor to review, edit or reject.\\n"+aiCase(true)+"\\nWorking diagnosis: "+AIS.dx+"\\nInstructions:\\n- Decide whether management is medical, surgical, or both. For surgery give the procedure, indication, urgency and pre-op work-up.\\n- Prescribe by generic name with adult doses used in India (adjust for age, weight, kidney or liver disease and pregnancy). Check allergies and current drugs; list interactions or contraindications under cautions.\\n- Frequency in Indian notation (1-0-1 = morning-afternoon-night). timing is one of: After food, Before food, With food, Empty stomach, At bedtime, As needed.\\n- Advice must fit THIS patient's history. Include warning signs to return early.\\n- Suggest physiotherapy or a psychologist only when there is a reason. Give a review interval in days.\\n- Prefer medicines in the clinic pharmacy stock below when clinically appropriate; you may suggest others when better.\\nClinic pharmacy stock (generic strength (form) | units): "+stock+"\\nReply with ONLY this JSON: {\\"approach\\":\\"medical|surgical|both\\",\\"surgical\\":{\\"recommended\\":false,\\"procedure\\":\\"\\",\\"indication\\":\\"\\",\\"urgency\\":\\"emergency|urgent|elective\\",\\"preop\\":[\\"\\"],\\"justification\\":\\"\\"},\\"medicines\\":[{\\"generic\\":\\"\\",\\"form\\":\\"Tab\\",\\"strength\\":\\"\\",\\"dose\\":\\"1 tab\\",\\"frequency\\":\\"1-0-1\\",\\"timing\\":\\"After food\\",\\"duration\\":\\"5 days\\",\\"instructions\\":\\"\\",\\"reason\\":\\"\\"}],\\"cautions\\":[\\"\\"],\\"advice\\":[{\\"text\\":\\"\\",\\"why\\":\\"\\"}],\\"physio\\":{\\"needed\\":false,\\"reason\\":\\"\\"},\\"psych\\":{\\"needed\\":false,\\"reason\\":\\"\\"},\\"reviewInDays\\":7,\\"reviewReason\\":\\"\\"}");
+   AIS.t=r;AIS.med=new Set((r.medicines||[]).map((x,i)=>i));const w=W();w.treatment=r;w.finalDx=AIS.dx;await saveWork(w)}catch(e){toast(e.message)}
+  AIS.busy="";drawAI()});
+ $("#aim")&&($("#aim").onclick=async()=>{const v=C.visit,rx=JSON.parse(JSON.stringify(v.rx||{items:[]}));rx.items=rx.items||[];
+  const add=[...AIS.med].sort((x,y)=>x-y).map(i=>t.medicines[i]).filter(Boolean).map(m=>({form:m.form||"",generic:m.generic||"",strength:m.strength||"",dose:m.dose||"",frequency:m.frequency||"",timing:m.timing||"After food",duration:m.duration||"",instructions:m.instructions||""}));
+  add.forEach(m=>{if(!rx.items.some(x=>(x.generic||"").toLowerCase()===m.generic.toLowerCase()))rx.items.push(m)});
+  rx.dx=rx.dx||AIS.dx;const adv=(t.advice||[]).map(x=>x.text||x).filter(Boolean);rx.advice=[...new Set([...(rx.advice||[]),...adv])];
+  if(t.reviewInDays&&!rx.review){const d=new Date(Date.now()+t.reviewInDays*864e5);rx.review=d.toISOString().slice(0,10);rx.reviewNote=rx.reviewNote||t.reviewReason||""}
+  try{await api("/api/doctor/visit/save",{id:v.id,patch:{rx}});v.rx=rx;toast(add.length+" medicine(s) added. Check them in Medicines, then send to the pharmacy.");TAB="med";drawChart()}catch(e){toast(e.message)}});
+}
+
 async function paneMeds(){
  if(!STOCK){try{STOCK=(await api("/api/pharmacy/stock")).stock}catch{STOCK=[]}}
  const v=C.visit,rx=JSON.parse(JSON.stringify(v.rx||{items:[]}));rx.items=rx.items||[];
