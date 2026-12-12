@@ -177,7 +177,9 @@ fun CheckinScreen(vm: CallViewModel, onBack: () -> Unit) {
     var lang by remember { mutableStateOf("en") }
     fun t(k: String) = T[lang]?.get(k) ?: T["en"]!![k] ?: k
 
-    var stage by remember { mutableStateOf("start") } // start, chat, saving, done
+    var stage by remember { mutableStateOf("start") } // start, complaints, chat, saving, done
+    val picked = remember { mutableStateListOf<String>() } // chief complaints ticked by body system, "system:item"
+    var openSystem by remember { mutableStateOf(0) }
     var name by remember { mutableStateOf(vm.prefs.patientName) }
     var age by remember { mutableStateOf("") }
     var sex by remember { mutableStateOf("") }
@@ -282,12 +284,12 @@ fun CheckinScreen(vm: CallViewModel, onBack: () -> Unit) {
     }
 
     Column(Modifier.fillMaxSize().imePadding()) {
-        TopBar(if (stage == "chat") "${t("q")} ${qa.size + 1}" else "Check-in", onBack)
+        TopBar(if (stage == "chat" || stage == "complaints") "${t("q")} ${qa.size + 1}" else "Check-in", onBack)
         Column(
             Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            if (stage == "start" || stage == "chat") {
+            if (stage == "start" || stage == "complaints" || stage == "chat") {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     LANGS.forEach { (k, label) ->
                         Choice(label, lang == k) {
@@ -328,10 +330,54 @@ fun CheckinScreen(vm: CallViewModel, onBack: () -> Unit) {
                     Button(
                         onClick = {
                             if (name.isBlank() || age.isBlank() || sex.isBlank() || !consent) { err = t("need") }
-                            else { err = null; stage = "chat"; turns.clear(); qa.clear(); urgent = false; nextQuestion() }
+                            else {
+                                err = null; turns.clear(); qa.clear(); urgent = false; picked.clear(); free = ""; openSystem = 0
+                                stage = "complaints"; speak(ccText(lang, "q") + ". " + ccText(lang, "sub"))
+                            }
                         },
                         modifier = Modifier.fillMaxWidth().height(54.dp),
                     ) { Text(t("start"), fontSize = 18.sp) }
+                }
+                "complaints" -> {
+                    // Question 1: chief complaints, ticked by body system (fixed list, no AI); the AI then asks about them.
+                    Row(verticalAlignment = Alignment.Top) {
+                        Text(ccText(lang, "q"), color = Ui.Text, fontSize = 24.sp, fontFamily = FontFamily.Serif, lineHeight = 30.sp, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { speak(ccText(lang, "q") + ". " + ccText(lang, "sub")) }) {
+                            Icon(Icons.AutoMirrored.Filled.VolumeUp, "Read aloud", tint = Ui.Teal)
+                        }
+                    }
+                    Text(ccText(lang, "sub"), color = Ui.Muted, fontSize = 15.sp)
+                    if (picked.isNotEmpty()) {
+                        Text(ccText(lang, "you"), color = Ui.Text, fontWeight = FontWeight.SemiBold)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            picked.toList().forEach { k ->
+                                val (s, i) = k.split(":").map { it.toInt() }
+                                Choice(pickLang(BODY_SYSTEMS[s].items[i], lang) + "  ✕", true) { picked.remove(k) }
+                            }
+                        }
+                    }
+                    ComplaintPicker(lang, sex, picked, openSystem, ccText(lang, "chosen")) { openSystem = it }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(free, { free = it.take(300) }, label = { Text(ccText(lang, "other")) }, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { startListening() }, modifier = Modifier.size(56.dp).clip(RoundedCornerShape(28.dp)).background(Ui.Teal)) {
+                            Icon(Icons.Filled.Mic, t("speak"), tint = androidx.compose.ui.graphics.Color.White)
+                        }
+                    }
+                    if (micMissing) Text(t("nomic"), color = Ui.Muted, fontSize = 13.sp)
+                    Button(
+                        onClick = {
+                            val q = "What brings you to the clinic today?"
+                            val ticked = complaintsForDoctor(picked.toList())
+                            val a = listOf(ticked, free.trim().let { if (it.isNotEmpty()) "Patient's own words: $it" else "" }).filter { it.isNotBlank() }.joinToString("; ")
+                            tts[0]?.stop()
+                            qa.add(q to a)
+                            turns.add("assistant" to JSONObject().put("done", false).put("question", ccText(lang, "q")).put("multi", true).toString())
+                            turns.add("user" to "Chief complaints ticked by body system: $a. Ask about each one next (duration first), one question at a time.")
+                            stage = "chat"; nextQuestion()
+                        },
+                        enabled = picked.isNotEmpty() || free.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth().height(54.dp),
+                    ) { Text(t("next"), fontSize = 18.sp) }
                 }
                 "chat" -> {
                     qa.takeLast(2).forEach { (q, a) -> Text("$q — $a", color = Ui.Muted, fontSize = 13.sp) }
@@ -400,7 +446,7 @@ fun CheckinScreen(vm: CallViewModel, onBack: () -> Unit) {
                         Text(t(if (newPatient) "newid" else "keepid"), color = Ui.Muted, fontSize = 14.sp, textAlign = TextAlign.Center)
                     }
                     Button(onClick = {
-                        name = ""; age = ""; sex = ""; phone = ""; givenId = ""; pid = ""; consent = false; stage = "start"; token = 0; closing = ""
+                        name = ""; age = ""; sex = ""; phone = ""; givenId = ""; pid = ""; consent = false; stage = "start"; token = 0; closing = ""; picked.clear()
                         turns.clear(); qa.clear(); current = null; urgent = false
                     }) { Text(t("another")) }
                 }
