@@ -792,11 +792,151 @@ async function voiceHook(request, env, path) {
 
 // ---------- AI reading of report photos and PDFs ----------
 // The file goes to the paid AI (OpenAI or Claude) as an image or PDF; the free Workers AI can't read files.
-const REPORT_PROMPT = `You read a medical investigation report (lab, imaging, ECG, histopathology, discharge summary) for a qualified doctor in India.
+// ================= normal values (standard Indian adult reference ranges) =================
+// [id, name, aliases, unit, [maleLo, maleHi], [femaleLo, femaleHi] or null (= male), critLo, critHi, group, conversions {unit: factor to the main unit}]
+// Labs differ slightly; a range printed on the patient's own report takes priority. null = no limit on that side.
+const REF_RANGES = [
+  ["hb", "Haemoglobin", "hb,hgb,haemoglobin,hemoglobin", "g/dL", [13, 17], [12, 15], 7, 20, "Blood count", { "g/l": 0.1 }],
+  ["rbc", "RBC count", "rbc,rbc count,red cell count,total rbc", "million/µL", [4.5, 5.5], [3.8, 4.8], null, null, "Blood count"],
+  ["pcv", "PCV / haematocrit", "pcv,hct,haematocrit,hematocrit,packed cell volume", "%", [40, 50], [36, 46], 20, 60, "Blood count"],
+  ["mcv", "MCV", "mcv,mean corpuscular volume", "fL", [83, 101], null, null, null, "Blood count"],
+  ["mch", "MCH", "mch,mean corpuscular haemoglobin", "pg", [27, 32], null, null, null, "Blood count"],
+  ["mchc", "MCHC", "mchc", "g/dL", [31.5, 34.5], null, null, null, "Blood count"],
+  ["rdw", "RDW-CV", "rdw,rdw-cv,rdw cv", "%", [11.6, 14], null, null, null, "Blood count"],
+  ["tlc", "Total leucocyte count", "tlc,wbc,total wbc,total leucocyte count,total leukocyte count,total count,wbc count,tc", "/µL", [4000, 10000], null, 2000, 30000, "Blood count"],
+  ["neut", "Neutrophils", "neutrophils,neutrophil,polymorphs,neut", "%", [40, 80], null, null, null, "Blood count"],
+  ["lymph", "Lymphocytes", "lymphocytes,lymphocyte,lymph", "%", [20, 40], null, null, null, "Blood count"],
+  ["mono", "Monocytes", "monocytes,monocyte", "%", [2, 10], null, null, null, "Blood count"],
+  ["eos", "Eosinophils", "eosinophils,eosinophil,eos", "%", [1, 6], null, null, null, "Blood count"],
+  ["baso", "Basophils", "basophils,basophil", "%", [0, 2], null, null, null, "Blood count"],
+  ["anc", "Absolute neutrophil count", "anc,absolute neutrophil count", "/µL", [2000, 7000], null, 500, null, "Blood count"],
+  ["aec", "Absolute eosinophil count", "aec,absolute eosinophil count", "/µL", [40, 440], null, null, null, "Blood count"],
+  ["plt", "Platelet count", "platelets,platelet count,plt,platelet", "/µL", [150000, 410000], null, 20000, 1000000, "Blood count"],
+  ["esr", "ESR", "esr,erythrocyte sedimentation rate", "mm/hr", [0, 15], [0, 20], null, null, "Blood count"],
+  ["retic", "Reticulocyte count", "reticulocytes,reticulocyte count,retic", "%", [0.5, 2.5], null, null, null, "Blood count"],
+  ["fbs", "Fasting blood sugar", "fbs,fasting blood sugar,fasting glucose,fasting plasma glucose,fpg,glucose fasting", "mg/dL", [70, 100], null, 50, 400, "Sugar", { "mmol/l": 18 }],
+  ["ppbs", "Post-prandial blood sugar", "ppbs,post prandial blood sugar,postprandial glucose,pp sugar,ppbg,2 hr pp", "mg/dL", [70, 140], null, 50, 400, "Sugar", { "mmol/l": 18 }],
+  ["rbs", "Random blood sugar", "rbs,random blood sugar,random glucose,grbs,cbg,blood sugar random", "mg/dL", [70, 140], null, 50, 400, "Sugar", { "mmol/l": 18 }],
+  ["hba1c", "HbA1c", "hba1c,glycated haemoglobin,glycosylated haemoglobin,a1c", "%", [4, 5.6], null, null, null, "Sugar"],
+  ["urea", "Blood urea", "urea,blood urea,serum urea", "mg/dL", [17, 43], null, null, 200, "Kidney", { "mmol/l": 6.006 }],
+  ["bun", "BUN", "bun,blood urea nitrogen", "mg/dL", [7, 20], null, null, 100, "Kidney"],
+  ["creat", "Serum creatinine", "creatinine,serum creatinine,s creatinine,creat", "mg/dL", [0.7, 1.3], [0.6, 1.1], null, 6, "Kidney", { "µmol/l": 0.0113, "umol/l": 0.0113 }],
+  ["uric", "Uric acid", "uric acid,serum uric acid", "mg/dL", [3.5, 7.2], [2.6, 6], null, null, "Kidney"],
+  ["egfr", "eGFR", "egfr,estimated gfr", "mL/min/1.73m²", [90, null], null, 15, null, "Kidney"],
+  ["na", "Sodium", "sodium,na,serum sodium,s sodium,na+", "mmol/L", [135, 145], null, 120, 160, "Electrolytes", { "meq/l": 1 }],
+  ["k", "Potassium", "potassium,k,serum potassium,s potassium,k+", "mmol/L", [3.5, 5.1], null, 2.8, 6.2, "Electrolytes", { "meq/l": 1 }],
+  ["cl", "Chloride", "chloride,cl,serum chloride,cl-", "mmol/L", [98, 107], null, 80, 120, "Electrolytes", { "meq/l": 1 }],
+  ["hco3", "Bicarbonate", "bicarbonate,hco3,serum bicarbonate,tco2,total co2", "mmol/L", [22, 29], null, 10, 40, "Electrolytes", { "meq/l": 1 }],
+  ["ca", "Calcium (total)", "calcium,serum calcium,total calcium,ca", "mg/dL", [8.6, 10.2], null, 6.5, 13, "Electrolytes", { "mmol/l": 4.008 }],
+  ["ica", "Ionised calcium", "ionised calcium,ionized calcium,ica", "mmol/L", [1.12, 1.32], null, 0.8, 1.6, "Electrolytes"],
+  ["phos", "Phosphorus", "phosphorus,phosphate,serum phosphorus,inorganic phosphorus", "mg/dL", [2.5, 4.5], null, 1, null, "Electrolytes"],
+  ["mg", "Magnesium", "magnesium,serum magnesium,mg", "mg/dL", [1.7, 2.4], null, 1, 4.9, "Electrolytes"],
+  ["tbil", "Total bilirubin", "total bilirubin,bilirubin total,s bilirubin,serum bilirubin,t bil,tbil", "mg/dL", [0.3, 1.2], null, null, 15, "Liver", { "µmol/l": 0.0585, "umol/l": 0.0585 }],
+  ["dbil", "Direct bilirubin", "direct bilirubin,bilirubin direct,conjugated bilirubin,d bil", "mg/dL", [0, 0.3], null, null, null, "Liver", { "µmol/l": 0.0585, "umol/l": 0.0585 }],
+  ["ibil", "Indirect bilirubin", "indirect bilirubin,bilirubin indirect,unconjugated bilirubin", "mg/dL", [0.2, 0.8], null, null, null, "Liver"],
+  ["ast", "SGOT / AST", "sgot,ast,aspartate aminotransferase,sgot ast", "U/L", [0, 40], [0, 32], null, null, "Liver"],
+  ["alt", "SGPT / ALT", "sgpt,alt,alanine aminotransferase,sgpt alt", "U/L", [0, 41], [0, 33], null, null, "Liver"],
+  ["alp", "Alkaline phosphatase", "alp,alkaline phosphatase,sap,serum alkaline phosphatase", "U/L", [40, 129], [35, 104], null, null, "Liver"],
+  ["ggt", "GGT", "ggt,gamma gt,gamma glutamyl transferase,ggtp", "U/L", [10, 71], [6, 42], null, null, "Liver"],
+  ["tp", "Total protein", "total protein,serum protein,protein total", "g/dL", [6.4, 8.3], null, null, null, "Liver"],
+  ["alb", "Albumin", "albumin,serum albumin", "g/dL", [3.5, 5.2], null, 1.5, null, "Liver", { "g/l": 0.1 }],
+  ["glob", "Globulin", "globulin,serum globulin", "g/dL", [2, 3.5], null, null, null, "Liver"],
+  ["agr", "A/G ratio", "a/g ratio,ag ratio,albumin globulin ratio", "", [1, 2.1], null, null, null, "Liver"],
+  ["pt", "Prothrombin time", "pt,prothrombin time", "seconds", [11, 13.5], null, null, null, "Clotting"],
+  ["inr", "INR", "inr", "", [0.8, 1.2], null, null, 5, "Clotting"],
+  ["aptt", "aPTT", "aptt,ptt,activated partial thromboplastin time", "seconds", [25, 35], null, null, 100, "Clotting"],
+  ["ddimer", "D-dimer", "d-dimer,d dimer,ddimer", "µg/mL FEU", [0, 0.5], null, null, null, "Clotting", { "ng/ml": 0.001 }],
+  ["tc", "Total cholesterol", "total cholesterol,cholesterol,serum cholesterol,t chol", "mg/dL", [0, 200], null, null, null, "Lipids", { "mmol/l": 38.67 }],
+  ["ldl", "LDL cholesterol", "ldl,ldl cholesterol,ldl-c", "mg/dL", [0, 100], null, null, null, "Lipids", { "mmol/l": 38.67 }],
+  ["hdl", "HDL cholesterol", "hdl,hdl cholesterol,hdl-c", "mg/dL", [40, null], [50, null], null, null, "Lipids", { "mmol/l": 38.67 }],
+  ["tg", "Triglycerides", "triglycerides,tg,triglyceride,serum triglycerides", "mg/dL", [0, 150], null, null, 1000, "Lipids", { "mmol/l": 88.57 }],
+  ["vldl", "VLDL cholesterol", "vldl,vldl cholesterol", "mg/dL", [5, 40], null, null, null, "Lipids"],
+  ["nhdl", "Non-HDL cholesterol", "non-hdl,non hdl cholesterol,non-hdl cholesterol", "mg/dL", [0, 130], null, null, null, "Lipids"],
+  ["tsh", "TSH", "tsh,thyroid stimulating hormone,s tsh", "µIU/mL", [0.4, 4.5], null, null, null, "Thyroid", { "miu/l": 1, "mu/l": 1 }],
+  ["ft4", "Free T4", "ft4,free t4,free thyroxine", "ng/dL", [0.93, 1.7], null, null, null, "Thyroid"],
+  ["ft3", "Free T3", "ft3,free t3,free triiodothyronine", "pg/mL", [2, 4.4], null, null, null, "Thyroid"],
+  ["t3", "Total T3", "t3,total t3,triiodothyronine", "ng/dL", [80, 200], null, null, null, "Thyroid"],
+  ["t4", "Total T4", "t4,total t4,thyroxine", "µg/dL", [5.1, 14.1], null, null, null, "Thyroid"],
+  ["trop", "Troponin I", "troponin i,trop i,troponin,ctni", "ng/mL", [0, 0.04], null, null, null, "Cardiac"],
+  ["cpk", "CPK (total)", "cpk,ck,creatine kinase,cpk total", "U/L", [39, 308], [26, 192], null, null, "Cardiac"],
+  ["ldh", "LDH", "ldh,lactate dehydrogenase", "U/L", [135, 225], null, null, null, "Cardiac"],
+  ["ntbnp", "NT-proBNP", "nt-probnp,nt probnp,ntprobnp,bnp", "pg/mL", [0, 125], null, null, null, "Cardiac"],
+  ["crp", "CRP", "crp,c-reactive protein,c reactive protein,hs-crp", "mg/L", [0, 5], null, null, null, "Inflammation", { "mg/dl": 10 }],
+  ["pct", "Procalcitonin", "procalcitonin,pct", "ng/mL", [0, 0.5], null, null, null, "Inflammation"],
+  ["lactate", "Lactate", "lactate,serum lactate,lactic acid", "mmol/L", [0.5, 2.2], null, null, 4, "Inflammation"],
+  ["iron", "Serum iron", "serum iron,iron", "µg/dL", [65, 175], [50, 170], null, null, "Iron and vitamins"],
+  ["tibc", "TIBC", "tibc,total iron binding capacity", "µg/dL", [250, 450], null, null, null, "Iron and vitamins"],
+  ["ferritin", "Ferritin", "ferritin,serum ferritin", "ng/mL", [30, 400], [13, 150], null, null, "Iron and vitamins"],
+  ["tsat", "Transferrin saturation", "transferrin saturation,tsat,% saturation", "%", [20, 50], null, null, null, "Iron and vitamins"],
+  ["b12", "Vitamin B12", "vitamin b12,b12,cobalamin,vit b12", "pg/mL", [200, 900], null, null, null, "Iron and vitamins"],
+  ["vitd", "Vitamin D (25-OH)", "vitamin d,25-oh vitamin d,25 oh vit d,vit d,25-hydroxy vitamin d", "ng/mL", [30, 100], null, 10, 150, "Iron and vitamins"],
+  ["folate", "Folate", "folate,folic acid,serum folate", "ng/mL", [3, 17], null, null, null, "Iron and vitamins"],
+  ["amylase", "Amylase", "amylase,serum amylase", "U/L", [28, 100], null, null, null, "Pancreas"],
+  ["lipase", "Lipase", "lipase,serum lipase", "U/L", [13, 60], null, null, null, "Pancreas"],
+  ["psa", "PSA (total)", "psa,total psa,prostate specific antigen", "ng/mL", [0, 4], null, null, null, "Tumour markers"],
+  ["ph", "Blood pH (ABG)", "ph,arterial ph,abg ph", "", [7.35, 7.45], null, 7.2, 7.6, "Blood gas"],
+  ["pco2", "pCO2", "pco2,paco2", "mmHg", [35, 45], null, 20, 70, "Blood gas"],
+  ["po2", "pO2", "po2,pao2", "mmHg", [80, 100], null, 60, null, "Blood gas"],
+  ["usg", "Urine specific gravity", "specific gravity,urine specific gravity,sp gravity", "", [1.005, 1.03], null, null, null, "Urine"],
+  ["upus", "Urine pus cells", "pus cells,urine pus cells,wbc urine,leucocytes urine", "/HPF", [0, 5], null, null, null, "Urine"],
+  ["urbc", "Urine RBCs", "urine rbc,rbc urine,red cells urine,urine red blood cells", "/HPF", [0, 2], null, null, null, "Urine"],
+  ["uacr", "Urine albumin/creatinine ratio", "uacr,acr,urine acr,albumin creatinine ratio,microalbumin", "mg/g", [0, 30], null, null, null, "Urine"],
+];
+const REF_BY = (() => { const m = new Map(); for (const r of REF_RANGES) for (const a of [r[1], ...r[2].split(",")]) m.set(a.toLowerCase().replace(/[^a-z0-9%+/-]/g, ""), r); return m; })();
+const refKey = (s) => String(s || "").toLowerCase().replace(/\(.*?\)/g, "").replace(/[^a-z0-9%+/-]/g, "");
+function findRef(name) { return REF_BY.get(refKey(name)) || REF_BY.get(refKey(String(name).split(/[:,(]/)[0])) || null; }
+function refRange(r, sex) { return (String(sex).toLowerCase().startsWith("f") && r[5]) ? r[5] : r[4]; }
+function rangeText(rg, unit) { return (rg[0] === null || rg[0] === 0 ? (rg[1] === null ? "" : "≤ " + rg[1]) : rg[1] === null ? "≥ " + rg[0] : rg[0] + " – " + rg[1]) + (unit ? " " + unit : ""); }
+/** Compare one value with the Indian adult range: converts common units, then flags low / high / critical. */
+function compareLab(name, rawValue, rawUnit, sex) {
+  const r = findRef(name);
+  let v = parseFloat(String(rawValue).replace(/,/g, "").match(/-?\d+(\.\d+)?/)?.[0]);
+  const out = { test: name, value: String(rawValue), unit: rawUnit || "", ref: null, normal: "", flag: "" };
+  if (!r || isNaN(v)) return out;
+  const unit = String(rawUnit || "").toLowerCase().replace(/\s/g, "");
+  const conv = r[9] || {};
+  if (unit && conv[unit]) v = +(v * conv[unit]).toPrecision(4);
+  else if (!unit && ["fbs", "ppbs", "rbs"].includes(r[0]) && v < 35) v = +(v * 18).toPrecision(4); // sugar written in mmol/L
+  if (r[0] === "tlc" || r[0] === "anc" || r[0] === "aec") { if (v < 200) v = v * 1000; }
+  if (r[0] === "plt") { if (v < 10) v = v * 100000; else if (v < 2000) v = v * 1000; }
+  const rg = refRange(r, sex);
+  out.ref = r[0]; out.name = r[1]; out.group = r[8]; out.std = v; out.stdUnit = r[3]; out.normal = rangeText(rg, r[3]);
+  out.flag = (r[6] !== null && v < r[6]) || (r[7] !== null && v > r[7]) ? "critical" : rg[0] !== null && v < rg[0] ? "low" : rg[1] !== null && v > rg[1] ? "high" : "normal";
+  return out;
+}
+/** Pull "test value unit" pairs out of a lab result typed as free text. */
+function parseLabText(text) {
+  const out = [];
+  for (const line of String(text || "").split(/\n|;|\|/)) {
+    const re = /([A-Za-z][A-Za-z0-9 .\/%+()-]{0,40}?)\s*[:=]?\s*(-?\d[\d,]*(?:\.\d+)?)\s*([a-zA-Zµ%\/][a-zA-Zµ0-9%\/.²³-]{0,14})?/g;
+    let m;
+    while ((m = re.exec(line))) { const name = m[1].trim(); if (findRef(name)) out.push({ test: name, value: m[2], unit: m[3] || "" }); }
+  }
+  return out;
+}
+
+// Normal measurements the AI compares X-ray, ultrasound, CT, echo and ECG images or reports against (adults).
+const IMAGING_NORMALS = `Normal adult values to compare against:
+Chest X-ray (PA): cardiothoracic ratio < 0.5 (AP films magnify the heart); trachea central; mediastinum < 8 cm; hila, left slightly higher; costophrenic angles sharp; right hemidiaphragm 1-2 cm higher than left; no consolidation, collapse, nodule, effusion, pneumothorax or free gas under the diaphragm; bones and soft tissues intact.
+X-ray abdomen: no dilated loops (small bowel < 3 cm, colon < 6 cm, caecum < 9 cm), no air-fluid levels, no free gas, no radio-opaque calculi.
+Bones and joints X-ray: cortex continuous, normal alignment and joint space, no lytic or sclerotic lesion, no periosteal reaction.
+Ultrasound abdomen: liver span <= 15 cm, homogeneous echotexture; CBD <= 6 mm (up to about 10 mm after cholecystectomy or over 70 years); intrahepatic ducts not dilated; portal vein <= 13 mm; gallbladder wall <= 3 mm, no calculi or sludge; spleen <= 12 cm; pancreas head <= 3 cm, duct <= 3 mm; kidneys 9-12 cm, parenchyma >= 1.5 cm, corticomedullary differentiation maintained, no hydronephrosis or calculus; abdominal aorta < 3 cm; bladder wall <= 3 mm when full, post-void residual < 50 mL; prostate <= 25 mL (about 20 g); appendix <= 6 mm and compressible; no free fluid.
+Pelvis (female): uterus about 7-9 x 4-5 x 3-5 cm; endometrium 4-14 mm by cycle phase, <= 4-5 mm after menopause; ovaries volume <= 10 mL, fewer than 12 follicles each; no adnexal mass or free fluid.
+Thyroid ultrasound: each lobe about 4-6 x 1.5-2 x 1.5-2 cm, isthmus <= 3 mm, homogeneous, no nodule.
+Scrotum: testes about 4-5 x 2-3 x 2-3 cm, homogeneous, normal flow; epididymal head <= 12 mm; no hydrocele or varicocele (veins < 3 mm).
+CT brain: no haemorrhage, infarct, mass or midline shift; ventricles symmetric and normal size; grey-white differentiation preserved; basal cisterns open.
+Echo: LVEF 55-70%; LV end-diastolic diameter 4.2-5.8 cm (men), 3.8-5.2 cm (women); IVS and posterior wall 0.6-1.1 cm; LA < 4 cm; no regional wall motion abnormality; PASP < 35 mmHg; TAPSE >= 17 mm; no pericardial effusion.
+ECG: rate 60-100/min; sinus rhythm; PR 120-200 ms; QRS < 120 ms; QTc < 450 ms (men), < 460 ms (women); axis -30 to +90 degrees; no ST elevation or depression, no pathological Q waves.
+Bone density (DEXA): T-score >= -1.0 normal; -1.0 to -2.5 osteopenia; <= -2.5 osteoporosis.`;
+
+const REPORT_PROMPT = `You read a medical investigation for a qualified doctor in India. It may be a typed report (lab, imaging, ECG, histopathology, discharge summary) or an actual medical image (X-ray, a CT or MRI slice, an ultrasound frame, an ECG tracing), possibly exported from a PACS.
 Copy values exactly as printed; never invent a value you can't read. If the image is unclear, say so in "unreadable".
-Then interpret briefly in the light of the clinical context, if given. Suggest; the doctor decides.
+For lab values, give the range printed on the report; if none is printed, use the standard Indian adult range and flag against it.
+For an actual image, read it systematically (for a chest X-ray: projection and quality, trachea and mediastinum, heart size, hila, lungs, pleura and costophrenic angles, diaphragm and below it, bones, soft tissues, lines and tubes), compare every structure with the normal appearance and the normal values below, and list each abnormal finding with where it is. Do not report a finding you cannot actually see.
+Then interpret in the light of the clinical context, if given: impression, differential diagnosis and the most likely diagnosis, with your confidence. Suggest; the doctor (and the radiologist's report, for images) decides.
+${IMAGING_NORMALS}
 Reply with ONLY this JSON:
-{"reportType":"","reportDate":"","patientNameOnReport":"","findings":[{"test":"","value":"","unit":"","range":"","flag":"normal|high|low|abnormal|critical"}],"imagingFindings":"","impression":"one or two lines","critical":[""],"suggestedDiagnosis":"","furtherTests":[{"name":"","reason":""}],"unreadable":""}`;
+{"imageType":"report|image","reportType":"","reportDate":"","patientNameOnReport":"","findings":[{"test":"","value":"","unit":"","range":"","flag":"normal|high|low|abnormal|critical"}],"imagingFindings":"","normalComparison":[{"structure":"","finding":"","normal":"","status":"normal|abnormal"}],"impression":"one or two lines","critical":[""],"differentials":[{"diagnosis":"","likelihood":"high|moderate|low","basis":""}],"suggestedDiagnosis":"","confidence":"low|moderate|high","limitations":"","furtherTests":[{"name":"","reason":""}],"unreadable":""}`;
 
 async function aiReadFile(env, file, b64, context) {
   const text = REPORT_PROMPT + (context ? "\n\nClinical context:\n" + context : "");
@@ -2118,7 +2258,8 @@ async function handle(request, env) {
       if (!type) throw new HttpError(400, "Only photos (JPG, PNG) and PDF files");
       const id = crypto.randomUUID();
       const stored = env.FILES ? { r2: await putFileR2(env, id, data, type) } : { data };
-      await putDoc(env, "files", id, { name: clean(body.name, 120) || "report", type, ...stored, patientId: String(body.patientId || "").toUpperCase(), orderId: clean(body.orderId, 64), visitId: clean(body.visitId, 64), at: Date.now(), by: me.user.name || me.role });
+      const dc = body.dicom && typeof body.dicom === "object" ? Object.fromEntries(["modality", "bodyPart", "study", "series", "date", "size"].map((k) => [k, clean(body.dicom[k], 80)]).filter(([, x]) => x)) : null;
+      await putDoc(env, "files", id, { name: clean(body.name, 120) || "report", type, ...stored, ...(dc ? { dicom: dc } : {}), patientId: String(body.patientId || "").toUpperCase(), orderId: clean(body.orderId, 64), visitId: clean(body.visitId, 64), at: Date.now(), by: me.user.name || me.role });
       if (body.orderId) { const o = await getDoc(env, "orders", String(body.orderId)); if (o) { o.files = (o.files || []).concat([id]).slice(-10); await putDoc(env, "orders", String(body.orderId), o); } }
       return json({ id });
     }
@@ -2420,6 +2561,47 @@ async function handle(request, env) {
       } else v.complaintsVerified = null;
       await putDoc(env, "visits", String(body.visitId), v);
       return json({ ok: true, verified: v.complaintsVerified });
+    }
+
+    case "/api/refranges": {
+      await requireUser(env, body.session, STAFF_ROLES);
+      return json({ ranges: REF_RANGES.map((r) => ({ id: r[0], name: r[1], aliases: r[2], unit: r[3], male: rangeText(r[4], ""), female: rangeText(r[5] || r[4], ""),
+        critical: [r[6] !== null ? "< " + r[6] : "", r[7] !== null ? "> " + r[7] : ""].filter(Boolean).join(" or "), group: r[8] })), imaging: IMAGING_NORMALS });
+    }
+
+    case "/api/hmis/labvalues": {
+      // Every lab value we know for this visit: typed lab results, AI-read report files (last 120 days) and values the doctor typed.
+      await requireUser(env, body.session, ["doctor", "staff"]);
+      const v = await getDoc(env, "visits", String(body.visitId || ""));
+      if (!v) throw new HttpError(404, "Visit not found");
+      if (Array.isArray(body.manual)) {
+        v.labManual = body.manual.slice(0, 80).map((x) => ({ test: clean(x.test, 60), value: clean(x.value, 30), unit: clean(x.unit, 20), at: Number(x.at) || Date.now() })).filter((x) => x.test && x.value);
+        await putDoc(env, "visits", String(body.visitId), v);
+      }
+      const sex = v.patient?.sex || "", rows = [];
+      const orders = await listDocs(env, "orders", "json_extract(data, '$.visitId') = ?", [String(body.visitId)]);
+      for (const o of orders) if (o.status === "reported" && o.result)
+        for (const x of parseLabText(o.result)) rows.push(Object.assign(compareLab(x.test, x.value, x.unit, sex), { source: "Lab · " + o.test, at: o.reportedAt || o.orderedAt || 0 }));
+      if (v.patient?.id) {
+        const fr = (await D.prepare("SELECT json_extract(data, '$.name') AS name, json_extract(data, '$.at') AS at, json_extract(data, '$.aiRead') AS ai FROM docs WHERE coll = 'files' AND json_extract(data, '$.patientId') = ?").bind(v.patient.id).all()).results || [];
+        for (const f of fr) {
+          if (!f.ai || (f.at || 0) < Date.now() - 120 * 864e5) continue;
+          let ai; try { ai = typeof f.ai === "string" ? JSON.parse(f.ai) : f.ai; } catch { continue; }
+          for (const x of ai?.result?.findings || []) {
+            if (!x?.test || !/\d/.test(String(x.value || ""))) continue;
+            const c = compareLab(x.test, x.value, x.unit, sex);
+            if (!c.ref) { c.normal = x.range || ""; c.flag = x.flag && x.flag !== "normal" ? x.flag : x.flag || ""; c.reportRange = true; }
+            rows.push(Object.assign(c, { source: "Report file · " + (f.name || "report"), at: f.at || 0 }));
+          }
+        }
+      }
+      for (const x of v.labManual || []) rows.push(Object.assign(compareLab(x.test, x.value, x.unit, sex), { source: "Typed by doctor", at: x.at, manual: true }));
+      // Keep the latest value of each test
+      const latest = new Map();
+      for (const r of rows.sort((a, b) => a.at - b.at)) latest.set(r.ref || refKey(r.test), r);
+      const rank = { critical: 0, high: 1, low: 1, abnormal: 1, normal: 2, "": 3 };
+      const list = [...latest.values()].sort((a, b) => (rank[a.flag] ?? 3) - (rank[b.flag] ?? 3) || String(a.group || "zz").localeCompare(String(b.group || "zz")));
+      return json({ sex, age: v.patient?.age || "", values: list, manual: v.labManual || [] });
     }
 
     case "/api/hmis/flags": {
@@ -2959,7 +3141,8 @@ async function handle(request, env) {
       let b64 = f.data || "";
       if (f.r2) { const obj = env.FILES ? await env.FILES.get(f.r2) : null; if (!obj) throw new HttpError(404, "File not found in storage"); b64 = await obj.text(); }
       if (!b64) throw new HttpError(404, "The file is empty");
-      const read = await aiReadFile(env, f, b64, clean(body.context, 6000));
+      const src = f.dicom ? "This file is an image converted from a DICOM study (PACS): " + Object.entries(f.dicom).map(([k, x]) => k + " " + x).join(", ") + ".\n" : "";
+      const read = await aiReadFile(env, f, b64, src + clean(body.context, 6000));
       f.aiRead = { result: sanitize(read), at: Date.now(), by: me.user.name || me.role };
       await putDoc(env, "files", id, f);
       return json({ read, text: reportLines(read) });
@@ -4432,10 +4615,100 @@ const _paneResults=paneResults;
 paneResults=async function(){_paneResults();const p=C.patient||C.visit.patient||{};if(!p.id)return;
  let files=[];try{files=(await api("/api/files/list",{patientId:p.id})).files}catch{}
  const box=document.createElement("div");box.className="panel";box.style.marginTop="12px";
- box.innerHTML='<h3>Report files (photos and PDFs) <small>'+files.length+'</small></h3><div class="pb"><div class="acts" style="justify-content:flex-start"><button class="btn p" id="up">Upload a report (photo or PDF)</button></div>'+files.map(f=>'<div style="display:flex;gap:10px;align-items:center"><button class="btn" data-fv="'+f.id+'">View</button>'+(isDoc()?'<button class="btn" data-fa="'+f.id+'">'+(f.aiAt?"AI read again":"Read with AI")+'</button>':"")+esc(f.name)+' · <small>'+tm(f.at)+' · '+esc(f.by)+'</small></div>').join("")+'</div>';
+ box.innerHTML='<h3>Report files (photos and PDFs) <small>'+files.length+'</small></h3><div class="pb"><div class="acts" style="justify-content:flex-start"><button class="btn p" id="up">Upload a report, X-ray or scan (photo, PDF or DICOM)</button></div>'+files.map(f=>'<div style="display:flex;gap:10px;align-items:center"><button class="btn" data-fv="'+f.id+'">View</button>'+(isDoc()?'<button class="btn" data-fa="'+f.id+'">'+(f.aiAt?"AI read again":"Read with AI")+'</button>':"")+esc(f.name)+' · <small>'+tm(f.at)+' · '+esc(f.by)+'</small></div>').join("")+'</div>';
  $("#pane").appendChild(box);$$("[data-fv]",box).forEach(b=>b.onclick=()=>viewFile(b.dataset.fv));
  $$("[data-fa]",box).forEach(b=>b.onclick=()=>aiReadReport(b.dataset.fa,b));
  $("#up",box).onclick=async()=>{if(await uploadFor({patientId:p.id,visitId:C.visit.id}))chart(C.visit.id,true)}};
+// ---------- DICOM (from PACS) to an image the AI can read: uncompressed DICOM, first frame, window/level applied ----------
+function dicomToJpeg(buf){const dv=new DataView(buf),N=buf.byteLength;let p=0,little=true,explicit=true,ts="",swapped=false;const T={};let pix=-1,plen=0;
+ const str=(o,l)=>{let s="";for(let i=0;i<l&&o+i<N;i++){const c=dv.getUint8(o+i);if(c)s+=String.fromCharCode(c)}return s.trim()};
+ if(N>132&&str(128,4)==="DICM")p=132;
+ const LONG=["OB","OW","OF","SQ","UT","UN","OD","OL","UC","UR","OV","SV","UV"];
+ const KEEP={0x00280010:"rows",0x00280011:"cols",0x00280100:"bits",0x00280103:"signed",0x00280004:"photo",0x00281050:"wc",0x00281051:"ww",0x00281052:"ri",0x00281053:"rs",0x00080060:"modality",0x00180015:"bodyPart",0x00081030:"study",0x0008103E:"series",0x00080020:"date",0x00280002:"spp",0x00280006:"planar"};
+ const NUM=["rows","cols","bits","signed","spp","planar"];
+ while(p+8<=N){let g=dv.getUint16(p,little);
+  if(g!==2&&!swapped){swapped=true;if(ts==="1.2.840.10008.1.2")explicit=false;if(ts==="1.2.840.10008.1.2.2")little=false;g=dv.getUint16(p,little)}
+  const e=dv.getUint16(p+2,little),tag=((g<<16)|e)>>>0,vs=String.fromCharCode(dv.getUint8(p+4),dv.getUint8(p+5));let vr="",len,h;
+  if((g===2||explicit)&&/^[A-Z]{2}$/.test(vs)){vr=vs;if(LONG.includes(vr)){len=dv.getUint32(p+8,little);h=12}else{len=dv.getUint16(p+6,little);h=8}}else{len=dv.getUint32(p+4,little);h=8}
+  const v=p+h;
+  if(tag===0x7FE00010){pix=v;plen=len;break}
+  if(len===0xFFFFFFFF){let q=v;while(q+8<=N){if(dv.getUint16(q,little)===0xFFFE&&dv.getUint16(q+2,little)===0xE0DD){q+=8;break}q+=2}p=q;continue}
+  if(tag===0x00020010)ts=str(v,len);
+  const k=KEEP[tag];if(k){T[k]=NUM.includes(k)&&len>=2?dv.getUint16(v,little):str(v,len)}
+  p=v+len}
+ if(/^1\\.2\\.840\\.10008\\.1\\.2\\.(4|5)/.test(ts)||plen===0xFFFFFFFF)throw new Error("This DICOM is compressed (JPEG / JPEG 2000). Export it from the PACS as uncompressed DICOM, or as JPG / PNG, and upload again.");
+ if(pix<0||!T.rows||!T.cols)throw new Error("Couldn't find an image in this DICOM file.");
+ const R=T.rows,Cc=T.cols,bits=T.bits||16,spp=T.spp||1,n=R*Cc,c=document.createElement("canvas");c.width=Cc;c.height=R;const ctx=c.getContext("2d"),img=ctx.createImageData(Cc,R),o=img.data;
+ if(spp===3){for(let i=0;i<n;i++){const a=T.planar===1?[pix+i,pix+n+i,pix+2*n+i]:[pix+3*i,pix+3*i+1,pix+3*i+2];o[4*i]=dv.getUint8(a[0]);o[4*i+1]=dv.getUint8(a[1]);o[4*i+2]=dv.getUint8(a[2]);o[4*i+3]=255}}
+ else{const rs=parseFloat(T.rs)||1,ri=parseFloat(T.ri)||0,first=x=>parseFloat(String(x||"").split(String.fromCharCode(92))[0]);
+  const val=new Float32Array(n);for(let i=0;i<n;i++){let x=bits===8?dv.getUint8(pix+i):(T.signed?dv.getInt16(pix+2*i,little):dv.getUint16(pix+2*i,little));val[i]=x*rs+ri}
+  let wc=first(T.wc),ww=first(T.ww);
+  if(!(ww>0)){const s=Array.from(val.filter((_,i)=>i%Math.max(1,Math.floor(n/20000))===0)).sort((a,b)=>a-b);const lo=s[Math.floor(s.length*.01)],hi=s[Math.floor(s.length*.99)];wc=(lo+hi)/2;ww=Math.max(1,hi-lo)}
+  const lo=wc-ww/2,inv=T.photo==="MONOCHROME1";
+  for(let i=0;i<n;i++){let y=Math.round((val[i]-lo)/ww*255);y=y<0?0:y>255?255:y;if(inv)y=255-y;o[4*i]=o[4*i+1]=o[4*i+2]=y;o[4*i+3]=255}}
+ ctx.putImageData(img,0,0);
+ const sc=Math.min(1,2048/Math.max(R,Cc)),c2=document.createElement("canvas");c2.width=Math.round(Cc*sc);c2.height=Math.round(R*sc);c2.getContext("2d").drawImage(c,0,0,c2.width,c2.height);
+ return {type:"image/jpeg",data:c2.toDataURL("image/jpeg",.9).split(",")[1],dicom:{modality:T.modality||"",bodyPart:T.bodyPart||"",study:T.study||"",series:T.series||"",date:T.date||"",size:Cc+" x "+R}}}
+pickFile=function(){return new Promise(res=>{const i=document.createElement("input");i.type="file";i.accept="image/*,application/pdf,.dcm,.dicom,application/dicom";i.onchange=()=>res(i.files[0]);i.click()})};
+const _toB64=toB64;
+toB64=async function(file){const nm=(file.name||"").toLowerCase();let isDcm=/\\.(dcm|dicom)$/.test(nm)||file.type==="application/dicom";
+ if(!isDcm&&!file.type&&file.size>132){const h=new Uint8Array(await file.slice(128,132).arrayBuffer());isDcm=String.fromCharCode(...h)==="DICM"}
+ if(isDcm)return dicomToJpeg(await file.arrayBuffer());
+ if(file.type.startsWith("image/")){const img=await createImageBitmap(file);const s=Math.min(1,2048/Math.max(img.width,img.height));const c=document.createElement("canvas");c.width=Math.round(img.width*s);c.height=Math.round(img.height*s);c.getContext("2d").drawImage(img,0,0,c.width,c.height);return {type:"image/jpeg",data:c.toDataURL("image/jpeg",.88).split(",")[1]}}
+ return _toB64(file)};
+uploadFor=async function(meta){const f=await pickFile();if(!f)return false;try{const b=await toB64(f);await api("/api/files/upload",Object.assign({name:f.name+(b.dicom?" (DICOM "+[b.dicom.modality,b.dicom.bodyPart].filter(Boolean).join(" ")+")":""),type:b.type,data:b.data,dicom:b.dicom||null},meta));toast(b.dicom?"DICOM image uploaded":"Uploaded");return true}catch(e){toast(e.message);return false}};
+
+// ---------- normal values (standard Indian adult ranges) and the patient's values against them ----------
+let REFS=null;
+async function refsLoad(){if(!REFS)REFS=await api("/api/refranges");return REFS}
+async function showNormals(){const R=await refsLoad();const m=document.createElement("div");m.className="modal";
+ const draw=q=>{q=(q||"").toLowerCase();let g="";return '<table><thead><tr><th>Test</th><th>Unit</th><th>Men</th><th>Women</th><th>Critical</th></tr></thead><tbody>'+R.ranges.filter(r=>!q||(r.name+" "+r.aliases+" "+r.group).toLowerCase().includes(q)).map(r=>(r.group!==g?'<tr><td colspan="5" style="background:var(--soft);font-weight:700">'+esc(g=r.group)+'</td></tr>':"")+'<tr><td>'+esc(r.name)+'</td><td>'+esc(r.unit)+'</td><td>'+esc(r.male)+'</td><td>'+esc(r.female)+'</td><td style="color:var(--red)">'+esc(r.critical)+'</td></tr>').join("")+'</tbody></table>'};
+ m.innerHTML='<div style="max-width:860px;width:100%"><h3 style="margin-top:0">Normal values <small style="color:var(--muted)">standard Indian adult reference ranges · a range printed on the patient\\'s own report takes priority</small></h3><input id="nq" placeholder="Search a test" style="width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;margin-bottom:8px"><div id="nt" style="max-height:55vh;overflow:auto">'+draw("")+'</div><details style="margin-top:10px"><summary style="cursor:pointer">Imaging, ECG and echo normal values</summary><div style="white-space:pre-wrap;font-size:13px">'+esc(R.imaging)+'</div></details><div class="acts"><button class="btn p" id="nc">Close</button></div></div>';
+ document.body.appendChild(m);$("#nc",m).onclick=()=>m.remove();m.onclick=e=>{if(e.target===m)m.remove()};$("#nq",m).oninput=e=>{$("#nt",m).innerHTML=draw(e.target.value)}}
+const FLC={critical:"red",high:"amb",low:"amb",abnormal:"amb",normal:"grn"};
+async function labPanel(box){let L;try{L=await api("/api/hmis/labvalues",{visitId:C.visit.id})}catch(e){box.innerHTML='<h3>Lab values vs normal</h3><div class="empty">'+esc(e.message)+'</div>';return}
+ const R=await refsLoad().catch(()=>({ranges:[]})),ab=L.values.filter(x=>x.flag&&x.flag!=="normal");
+ box.innerHTML='<h3>Lab values vs normal <small>standard Indian adult ranges'+(L.sex?" · "+esc(L.sex):"")+(+L.age&&+L.age<18?" · <b style=\\'color:var(--amber)\\'>child: adult ranges may not apply</b>":"")+'</small></h3><div class="pb">'+
+ '<div class="acts" style="justify-content:flex-start;margin-bottom:8px"><button class="btn" id="lnv">Normal values</button>'+(isDoc()&&L.values.length?'<button class="btn p" id="lai">Interpret with AI</button>':"")+'</div>'+
+ (L.values.length?'<div style="overflow:auto"><table style="min-width:680px"><thead><tr><th>Test</th><th>Patient</th><th>Normal</th><th>Flag</th><th>From</th></tr></thead><tbody>'+L.values.map(x=>'<tr><td><b>'+esc(x.name||x.test)+'</b>'+(x.group?'<br><small>'+esc(x.group)+'</small>':"")+'</td><td style="'+(x.flag&&x.flag!=="normal"?"color:var(--red);font-weight:700":"")+'">'+esc(x.value)+' '+esc(x.unit||"")+(x.std!==undefined&&String(x.std)!==String(x.value).replace(/,/g,"")?'<br><small>= '+esc(x.std)+' '+esc(x.stdUnit)+'</small>':"")+'</td><td>'+esc(x.normal||"–")+(x.reportRange?' <small>(report)</small>':"")+'</td><td>'+(x.flag?'<span class="pill '+(FLC[x.flag]||"gry")+'">'+esc(x.flag)+'</span>':'<small>no range</small>')+'</td><td><small>'+esc(x.source)+'<br>'+tm(x.at)+'</small></td></tr>').join("")+'</tbody></table></div>':'<div class="empty">No lab values yet. They appear here from typed lab results, reports read with AI, or values you add below.</div>')+
+ '<div class="fr" style="margin-top:10px"><label class="f">Add a value · test<input id="lt" list="refl" placeholder="e.g. Haemoglobin"></label><label class="f">Value<input id="lv" placeholder="e.g. 9.8"></label><label class="f">Unit (if different)<input id="lu" placeholder="e.g. mmol/L"></label><button class="btn" id="la" style="align-self:end">Add</button></div><datalist id="refl">'+R.ranges.map(r=>'<option value="'+esc(r.name)+'">').join("")+'</datalist><div id="lres"></div></div>';
+ $("#lnv",box).onclick=showNormals;
+ $("#la",box).onclick=async()=>{const t=$("#lt",box).value.trim(),v=$("#lv",box).value.trim();if(!t||!v)return toast("Enter the test and its value");try{await api("/api/hmis/labvalues",{visitId:C.visit.id,manual:(L.manual||[]).concat([{test:t,value:v,unit:$("#lu",box).value.trim(),at:Date.now()}])});labPanel(box)}catch(e){toast(e.message)}};
+ $("#lai",box)&&($("#lai",box).onclick=async()=>{const b=$("#lai",box);b.disabled=true;b.textContent="Interpreting…";
+  const tbl=L.values.map(x=>(x.name||x.test)+": "+x.value+" "+(x.unit||"")+(x.std!==undefined?" (= "+x.std+" "+x.stdUnit+")":"")+" | normal "+(x.normal||"?")+" | "+(x.flag||"no range")).join("\\n");
+  const cx=typeof aiCase==="function"?aiCase(false):((C.patient||C.visit.patient||{}).age||"")+" years "+((C.patient||C.visit.patient||{}).sex||"");
+  try{const j=await aiJson("You are a clinical decision-support assistant for a qualified doctor in India. Interpret this patient's lab values against the standard Indian adult reference ranges given beside each value, together with the case.\\n"+cx+"\\nLab values (test: value | normal | flag):\\n"+tbl+"\\nGroup related abnormalities into patterns (for example microcytic anaemia, obstructive jaundice, acute kidney injury, uncontrolled diabetes, dyselectrolytaemia) and give a ranked list of likely diagnoses with the values that support each. Mention values that need urgent action. Never invent a value that is not listed.\\nReply with ONLY this JSON: {\\"summary\\":\\"\\",\\"urgent\\":[\\"\\"],\\"abnormal\\":[{\\"test\\":\\"\\",\\"value\\":\\"\\",\\"meaning\\":\\"\\"}],\\"patterns\\":[\\"\\"],\\"diagnoses\\":[{\\"diagnosis\\":\\"\\",\\"likelihood\\":\\"high|moderate|low\\",\\"basis\\":\\"\\"}],\\"furtherTests\\":[{\\"name\\":\\"\\",\\"reason\\":\\"\\"}]}");
+   const li=a=>(a||[]).filter(Boolean).map(x=>'<li>'+esc(x)+'</li>').join("");const lk={high:"red",moderate:"amb",low:"gry"};
+   $("#lres",box).innerHTML='<div class="aibox" style="margin-top:12px"><small>AI interpretation · for the doctor to check</small>'+(j.summary?'<h4>'+esc(j.summary)+'</h4>':"")+((j.urgent||[]).filter(Boolean).length?'<p style="color:var(--red)"><b>Urgent:</b></p><ul>'+li(j.urgent)+'</ul>':"")+
+    ((j.abnormal||[]).length?'<table><thead><tr><th>Test</th><th>Value</th><th>Meaning</th></tr></thead><tbody>'+j.abnormal.map(a=>'<tr><td>'+esc(a.test)+'</td><td>'+esc(a.value)+'</td><td>'+esc(a.meaning)+'</td></tr>').join("")+'</tbody></table>':"")+
+    ((j.patterns||[]).filter(Boolean).length?'<p><b>Patterns</b></p><ul>'+li(j.patterns)+'</ul>':"")+
+    '<p><b>Likely diagnoses</b></p>'+(j.diagnoses||[]).map((d,i)=>'<div style="margin:6px 0"><span class="pill '+(lk[d.likelihood]||"")+'">'+esc(d.likelihood||"")+'</span> <b>'+(i+1)+'. '+esc(d.diagnosis)+'</b> <small>'+esc(d.basis||"")+'</small> <button class="btn" data-pdx="'+esc(d.diagnosis)+'">Use as provisional</button></div>').join("")+
+    ((j.furtherTests||[]).length?'<p><b>Further tests</b></p><ul>'+j.furtherTests.map(t=>'<li><b>'+esc(t.name)+'</b> · '+esc(t.reason||"")+'</li>').join("")+'</ul>':"")+'</div>';
+   $$("[data-pdx]",box).forEach(x=>x.onclick=()=>useProvisional(x.dataset.pdx))}catch(e){toast(e.message)}
+  b.disabled=false;b.textContent="Interpret with AI"})}
+async function useProvisional(dx){const w=Object.assign({},C.visit.work||{},{provisional:dx});try{await api("/api/doctor/visit/save",{id:C.visit.id,patch:{work:w}});C.visit.work=w;if(typeof AIS!=="undefined"&&AIS&&AIS.vid===C.visit.id)AIS.dx=dx;toast("Provisional diagnosis: "+dx)}catch(e){toast(e.message)}}
+const _paneResults2=paneResults;
+paneResults=async function(){await _paneResults2();const box=document.createElement("div");box.className="panel";box.style.marginTop="12px";const g=$("#pane .grid2");if(g)g.after(box);else $("#pane").appendChild(box);labPanel(box)};
+
+// AI reading of a report file or an image (including PACS / DICOM): adds the comparison with normal and the differentials
+aiReadReport=async function(id,btn){const v=C.visit||{},cs=v.caseSheet||{};btn.disabled=true;btn.textContent="Reading…";
+ const ctx=typeof aiCase==="function"?aiCase(false):[(v.patient?.age||"")+" y "+(v.patient?.sex||""),(cs.chiefComplaints||[]).map(c=>c.complaint+" "+(c.duration||"")).join("; "),cs.hpi||""].filter(Boolean).join("\\n");
+ try{const g=await guardIn(ctx);const r=await api("/api/ai/report",{fileId:id,context:g.text});const j=guardOut(r.read||{},g);
+  const fl=(f)=>f==="critical"||f==="high"||f==="low"||f==="abnormal",lk={high:"red",moderate:"amb",low:"gry"};
+  const rows=(j.findings||[]).map(f=>{const c=f.range?null:f;return '<tr><td>'+esc(f.test)+'</td><td style="'+(fl(f.flag)?"color:var(--red);font-weight:700":"")+'">'+esc(f.value)+' '+esc(f.unit||"")+'</td><td>'+esc(f.range||"")+'</td><td>'+(f.flag?'<span class="pill '+(FLC[f.flag]||"gry")+'">'+esc(f.flag)+'</span>':"")+'</td></tr>'}).join("");
+  modal('<div class="rep"><h2>AI reading '+(j.imageType==="image"?"of the image":"of the report")+'</h2><p><small>'+(j.imageType==="image"?"An AI reading of an image is not a radiologist's report. Confirm with the radiologist and the full study.":"Check every value against the original report before using it.")+'</small></p><p><b>'+esc(j.reportType||"Report")+'</b> '+esc(j.reportDate||"")+(j.patientNameOnReport?' · name on report: '+esc(j.patientNameOnReport):"")+(j.confidence?' · confidence: <b>'+esc(j.confidence)+'</b>':"")+'</p>'+
+   (rows?'<table><thead><tr><th>Test</th><th>Value</th><th>Normal</th><th>Flag</th></tr></thead><tbody>'+rows+'</tbody></table>':"")+
+   (j.imagingFindings?'<h4>Findings</h4><div style="white-space:pre-wrap">'+esc(j.imagingFindings)+'</div>':"")+
+   ((j.normalComparison||[]).length?'<h4>Compared with normal</h4><table><thead><tr><th>Structure</th><th>This patient</th><th>Normal</th><th></th></tr></thead><tbody>'+j.normalComparison.map(x=>'<tr><td>'+esc(x.structure)+'</td><td>'+esc(x.finding)+'</td><td><small>'+esc(x.normal)+'</small></td><td><span class="pill '+(x.status==="abnormal"?"red":"grn")+'">'+esc(x.status)+'</span></td></tr>').join("")+'</tbody></table>':"")+
+   (j.impression?'<h4>Impression</h4><div>'+esc(j.impression)+'</div>':"")+
+   ((j.critical||[]).filter(Boolean).length?'<h4 style="color:var(--red)">Critical</h4><ul>'+j.critical.filter(Boolean).map(x=>'<li>'+esc(x)+'</li>').join("")+'</ul>':"")+
+   ((j.differentials||[]).length?'<h4>Differential diagnosis</h4>'+j.differentials.map((d,i)=>'<div style="margin:4px 0"><span class="pill '+(lk[d.likelihood]||"")+'">'+esc(d.likelihood||"")+'</span> <b>'+(i+1)+'. '+esc(d.diagnosis)+'</b> <small>'+esc(d.basis||"")+'</small></div>').join(""):"")+
+   (j.suggestedDiagnosis?'<h4>Suggested diagnosis</h4><div><b>'+esc(j.suggestedDiagnosis)+'</b> '+(isDoc()?'<button class="btn" id="rdx">Use as provisional</button>':"")+'</div>':"")+
+   ((j.furtherTests||[]).length?'<h4>Further tests</h4><ul>'+j.furtherTests.map(t=>'<li><b>'+esc(t.name)+'</b> · '+esc(t.reason||"")+'</li>').join("")+'</ul>':"")+
+   (j.limitations?'<p><small><b>Limits:</b> '+esc(j.limitations)+'</small></p>':"")+(j.unreadable?'<p style="color:var(--red)">Not readable: '+esc(j.unreadable)+'</p>':"")+'</div>');
+  const d=document.getElementById("rdx");if(d)d.onclick=()=>useProvisional(j.suggestedDiagnosis);
+  btn.textContent="AI read again";const rv=$("#pane .panel:nth-of-type(2)");}catch(e){toast(e.message);btn.textContent="Read with AI"}btn.disabled=false};
+
 
 // AI reads a report photo or PDF; the doctor checks it against the original.
 async function aiReadReport(id,btn){const v=C.visit||{},cs=v.caseSheet||{};btn.disabled=true;btn.textContent="Reading…";
