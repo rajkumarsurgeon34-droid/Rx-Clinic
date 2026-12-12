@@ -3343,7 +3343,7 @@ label.f{display:grid;gap:4px;font-size:12px;color:var(--muted);font-weight:600}l
 #srkp .sf{display:flex;gap:6px;padding:8px;border-top:1px solid var(--line)}#srkp textarea{flex:1;resize:none;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:14px}#srkp .sf .btn{align-self:flex-end}
 #srkp .sug{display:flex;flex-wrap:wrap;gap:6px}#srkp .sug button{border:1px solid var(--line);background:var(--card);border-radius:999px;padding:5px 10px;font-size:12.5px}#srkp .hint{font-size:12px;color:var(--muted);text-align:center}
 @media (max-width:560px){#srkp{right:0;left:0;bottom:0;width:100vw;max-width:100vw;height:100%;max-height:100%;border-radius:0}}@media print{#srkb,#srkp{display:none!important}}
-.cks{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px}.cks label{display:flex;gap:5px;align-items:center}.cks b{width:100%;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:4px}
+.ckd{border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:6px 0;background:var(--card)}.ckd summary{cursor:pointer;font-weight:600;font-size:13.5px;padding:4px 0}.ckd[open] summary{margin-bottom:6px}.ckn{color:var(--accent);font-weight:600;font-size:12px;margin-left:6px}.cks{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px}.cks label{display:flex;gap:5px;align-items:center}.cks b{width:100%;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:4px}
 .acts{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
 .note{border:1px solid var(--line);border-radius:6px;padding:10px;font-size:13px}.note h5{margin:0 0 4px;font-size:13px}.note .m{color:var(--muted);font-size:12px}.note dl{margin:6px 0 0;display:grid;grid-template-columns:160px 1fr;gap:3px 10px}.note dt{color:var(--muted)}.note dd{margin:0;white-space:pre-wrap}
 .slots{display:flex;flex-wrap:wrap;gap:6px}.slots button{border:1px solid var(--line);background:#fff;border-radius:5px;padding:5px 9px;font-size:12.5px}.slots button.on{background:var(--head);color:#fff;border-color:var(--head)}.slots button:disabled{opacity:.35}
@@ -3457,10 +3457,35 @@ function paneHome(){
  panel("Notes history",["Date","Notes","Doctor"],notes)+panel("Prescription history",["Date","Medicine","Frequency","Days"],rx.slice(0,15))+panel("Certificates & letters",["Date","Document","Doctor"],svc)+'</div>';
 }
 
+// ---------- symptoms and signs by system (OPD assessment checklists; tap a heading to open it) ----------
+const SYMPTOMS=[
+ ["Symptoms · General",["Fever","Chills / rigors","Night sweats","Fatigue","Generalised weakness","Weight loss","Weight gain","Loss of appetite","Body ache"],1],
+ ["Symptoms · Cardiovascular",["Chest pain","Palpitations","Breathlessness on exertion","Orthopnoea","PND","Leg swelling","Syncope / fainting","Claudication"],1],
+ ["Symptoms · Respiratory",["Cough","Sputum","Haemoptysis","Breathlessness","Wheeze","Pleuritic chest pain","Noisy breathing","Snoring"],1],
+ ["Symptoms · Gastrointestinal",["Abdominal pain","Nausea","Vomiting","Haematemesis","Dysphagia","Heartburn","Bloating","Diarrhoea","Constipation","Altered bowel habit","Bleeding per rectum","Malena","Jaundice","Abdominal distension","Lump in abdomen","Pain / swelling at anus"],1],
+ ["Symptoms · Genitourinary",["Burning micturition","Frequency","Urgency","Nocturia","Haematuria","Hesitancy / poor stream","Retention of urine","Incontinence","Flank pain","Scrotal swelling","Urethral discharge","Vaginal discharge"],1],
+ ["Symptoms · Nervous system",["Headache","Giddiness / vertigo","Seizures","Limb weakness","Numbness / tingling","Altered sensorium","Speech difficulty","Facial deviation","Tremor","Memory loss","Unsteady gait"],1],
+ ["Symptoms · Musculoskeletal",["Joint pain","Joint swelling","Morning stiffness","Back pain","Neck pain","Muscle pain","Restricted movement","Deformity"],1],
+ ["Symptoms · Skin",["Rash","Itching","Ulcer / non-healing wound","Swelling / lump","Hair loss","Nail changes","Discoloration"],1],
+ ["Symptoms · ENT and eye",["Ear pain","Ear discharge","Hearing loss","Tinnitus","Nasal block","Epistaxis","Sore throat","Hoarseness","Red eye","Blurred vision","Eye pain","Watering of eye"],1],
+ ["Symptoms · Endocrine",["Polyuria","Polydipsia","Polyphagia","Heat intolerance","Cold intolerance","Neck swelling","Excess sweating"],1],
+ ["Symptoms · Breast and women's health",["Breast lump","Breast pain","Nipple discharge","Irregular periods","Heavy periods","Missed period","Post-menopausal bleeding","Pelvic pain","White discharge"],1],
+ ["Symptoms · Mental health",["Low mood","Anxiety","Sleep disturbance","Irritability","Hallucinations","Thoughts of self-harm"],1],
+];
+const SIGNS=[
+ ["General examination",["Conscious","Oriented","Well built and nourished","Febrile","Pallor","Icterus","Cyanosis","Clubbing","Koilonychia","Lymphadenopathy","Pedal oedema","Dehydration","Raised JVP","Thyroid enlargement"]],
+ ["Signs · Cardiovascular",["S1 S2 heard","Murmur","Irregular rhythm","Tachycardia","Bradycardia","Gallop (S3 / S4)","Pericardial rub","Displaced apex","Weak / absent peripheral pulses","Varicose veins"],1],
+ ["Signs · Respiratory",["B/L air entry equal","Decreased air entry","Wheeze / rhonchi","Crepitations","Bronchial breathing","Dull on percussion","Hyper-resonance","Tracheal shift","Accessory muscle use","Chest indrawing"],1],
+ ["Signs · Abdomen",["Soft, non-tender","Tenderness","Guarding","Rigidity","Rebound tenderness","Distension","Visible peristalsis","Hepatomegaly","Splenomegaly","Palpable mass","Free fluid / shifting dullness","Bowel sounds present","Bowel sounds absent","Hernial orifices free","Renal angle tenderness","PR: normal"],1],
+ ["Signs · Nervous system",["No focal deficit","Altered sensorium","Neck stiffness","Motor weakness","Sensory loss","Brisk reflexes","Plantar extensor","Cranial nerve palsy","Cerebellar signs","Abnormal gait"],1],
+ ["Signs · Musculoskeletal",["Joint swelling","Joint tenderness","Local warmth","Deformity","Restricted range of movement","Crepitus","Spinal tenderness","Muscle wasting"],1],
+ ["Signs · Skin and wound",["Rash","Ulcer","Cellulitis","Abscess","Healed scar","Petechiae / purpura","Pressure sore","Wound infection"],1],
+ ["Signs · Breast and genitalia",["Breast lump","Axillary nodes","Hydrocele","Inguinal hernia","Testes normal","Per speculum normal"],1],
+];
 // ---------- assessment templates ----------
 const TPL={
  "OPD assessment":{f:[["cc","Chief complaints",3],["hpi","History of present illness",4],["past","Past history (medical, surgical)",2],["drug","Drug history",2],["family","Family history",1],["social","Social history",1]],
-  ck:[["Individual history",["Smoker","Alcohol","Tobacco chewing","Vegetarian","Mixed diet","Sleep normal","Bowel normal","Bladder normal"]],["General examination",["Conscious","Oriented","Pallor","Icterus","Cyanosis","Clubbing","Lymphadenopathy","Pedal oedema"]],["Systems",["CVS: S1 S2 heard","RS: B/L air entry equal","P/A: soft, non-tender","CNS: no focal deficit"]]],
+  ck:[["Individual history",["Smoker","Alcohol","Tobacco chewing","Vegetarian","Mixed diet","Sleep normal","Bowel normal","Bladder normal"]]].concat(SYMPTOMS,SIGNS),
   f2:[["local","Local examination",3],["impression","Clinical impression",2],["plan","Plan",3]]},
  "Doctor's progress note":{f:[["subj","Subjective",2],["obj","Objective / examination",3],["assess","Assessment",2],["plan","Plan",3]],ck:[],f2:[]},
  "Pre-anaesthetic check":{f:[["airway","Airway (Mallampati, mouth opening, neck)",2],["cvsrs","Cardio-respiratory",2],["inv","Investigations reviewed",2]],ck:[["Risk",["ASA I","ASA II","ASA III","ASA IV","Difficult airway","NBM confirmed","Consent taken"]]],f2:[["plan","Anaesthesia plan",2]]},
@@ -3473,10 +3498,11 @@ function paneAssessment(){
  const pre={cc:(cs.chiefComplaints||[]).map(c=>c.complaint+(c.duration?" – "+c.duration:"")).join("; "),hpi:cs.hpi||"",past:[cs.past?.medical,cs.past?.surgical].filter(Boolean).join("; "),drug:cs.past?.drugs||"",family:cs.family||"",social:[cs.habits?.smoking,cs.habits?.alcohol].filter(Boolean).join("; "),dx:v.rx?.dx||"",meds:((v.rx&&v.rx.items)||[]).map(i=>[i.form,i.generic,i.strength,i.dose,i.frequency,i.timing,i.duration].filter(Boolean).join(" ")).join("\\n")};
  const fld=([k,l,r])=>'<label class="f">'+l+'<textarea name="'+k+'" rows="'+r+'">'+esc(pre[k]||"")+'</textarea></label>';
  $("#pane").innerHTML='<div class="panel"><h3>Assessment <small>Choose a template; the check-in answers are filled in.</small></h3><div class="pb"><div class="fr"><label class="f">Template<select id="tp">'+Object.keys(TPL).map(k=>'<option'+(k===TP?" selected":"")+'>'+k+'</option>').join("")+'</select></label><label class="f">Diagnosis / ICD-10 (optional)<input id="icd" placeholder="e.g. K30 Functional dyspepsia"></label></div>'+
- t.f.map(fld).join("")+t.ck.map(([g,items])=>'<div class="cks"><b>'+g+'</b>'+items.map(x=>'<label><input type="checkbox" data-g="'+esc(g)+'" value="'+esc(x)+'">'+esc(x)+'</label>').join("")+'</div>').join("")+t.f2.map(fld).join("")+
+ t.f.map(fld).join("")+t.ck.map(([g,items,fold])=>{const box=items.map(x=>'<label><input type="checkbox" data-g="'+esc(g)+'" value="'+esc(x)+'">'+esc(x)+'</label>').join("");return fold?'<details class="ckd"><summary>'+esc(g)+' <span class="ckn"></span></summary><div class="cks">'+box+'</div></details>':'<div class="cks"><b>'+g+'</b>'+box+'</div>'}).join("")+t.f2.map(fld).join("")+
  '<div class="acts"><button class="btn" onclick="window.print()">Print</button><button class="btn p" id="sv">Save note</button></div></div></div><h3 style="margin:16px 0 8px;font-size:14px">Saved notes</h3><div style="display:grid;gap:8px">'+
  ((v.notes||[]).slice().reverse().map(n=>'<div class="note"><h5>'+esc(n.template)+'</h5><div class="m">'+tm(n.at)+' · '+esc(n.by)+(n.icd?" · "+esc(n.icd):"")+'</div><dl>'+Object.entries(n.fields).filter(([,x])=>x&&x.length).map(([k,x])=>'<dt>'+esc(k)+'</dt><dd>'+esc(Array.isArray(x)?x.join(", "):x)+'</dd>').join("")+'</dl></div>').join("")||'<div class="empty">No notes yet.</div>')+'</div>';
  $("#tp").onchange=(e)=>{TP=e.target.value;paneAssessment()};
+ $$("#pane details.ckd").forEach(d=>d.onchange=()=>{const n=$$("input:checked",d).length;$(".ckn",d).textContent=n?n+" ticked":""});
  $("#sv").onclick=async()=>{const fields={};const labels={};[...t.f,...t.f2].forEach(([k,l])=>labels[k]=l);
   $$("#pane textarea").forEach(x=>{if(x.value.trim())fields[labels[x.name]||x.name]=x.value.trim()});
   t.ck.forEach(([g])=>{const on=$$('#pane input[data-g="'+g+'"]:checked').map(x=>x.value);if(on.length)fields[g]=on});
