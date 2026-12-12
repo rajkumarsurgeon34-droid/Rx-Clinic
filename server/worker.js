@@ -781,14 +781,14 @@ async function listDocs(env, coll, where = "", args = []) {
 // Bronze: 1 doctor, OPD. Silver: 2–4 doctors + inpatient. Gold: 5–20 doctors, full hospital. Platinum: 21+, OT, units, branches.
 // true = included, "addon" = needs the add-on switched on, false = not in the plan.
 const PLANS = {
-  bronze:   { name: "Bronze",   maxDoctors: 1,    maxStaff: 3,    fee: 0,     f: { lab: "addon", diagnostics: false, ip: false, ot: false, insurance: "addon", homecare: false, mobileunit: false, chat: false, reports: false, expenses: false, goals: false, templates: false, nondrug: false, purchase: false, branches: false, bookingfee: "addon" } },
-  silver:   { name: "Silver",   maxDoctors: 4,    maxStaff: 10,   fee: 0,     f: { lab: true, diagnostics: true, ip: true, ot: false, insurance: "addon", homecare: "addon", mobileunit: false, chat: true, reports: true, expenses: true, goals: false, templates: false, nondrug: true, purchase: false, branches: false, bookingfee: "addon" } },
-  gold:     { name: "Gold",     maxDoctors: 20,   maxStaff: 9999, fee: 0,     f: { lab: true, diagnostics: true, ip: true, ot: "addon", insurance: true, homecare: true, mobileunit: true, chat: true, reports: true, expenses: true, goals: true, templates: true, nondrug: true, purchase: true, branches: false, bookingfee: true } },
-  platinum: { name: "Platinum", maxDoctors: 9999, maxStaff: 9999, fee: 0,     f: { lab: true, diagnostics: true, ip: true, ot: true, insurance: true, homecare: true, mobileunit: true, chat: true, reports: true, expenses: true, goals: true, templates: true, nondrug: true, purchase: true, branches: "addon", bookingfee: true } },
+  bronze:   { name: "Bronze",   maxDoctors: 1,    maxStaff: 3,    fee: 0,     f: { lab: "addon", diagnostics: false, ip: false, ot: false, insurance: "addon", homecare: false, mobileunit: false, chat: false, reports: false, expenses: false, goals: false, templates: false, nondrug: false, purchase: false, branches: false, bookingfee: "addon", er: false, store: false, mrd: false } },
+  silver:   { name: "Silver",   maxDoctors: 4,    maxStaff: 10,   fee: 0,     f: { lab: true, diagnostics: true, ip: true, ot: false, insurance: "addon", homecare: "addon", mobileunit: false, chat: true, reports: true, expenses: true, goals: false, templates: false, nondrug: true, purchase: false, branches: false, bookingfee: "addon", er: true, store: "addon", mrd: true } },
+  gold:     { name: "Gold",     maxDoctors: 20,   maxStaff: 9999, fee: 0,     f: { lab: true, diagnostics: true, ip: true, ot: "addon", insurance: true, homecare: true, mobileunit: true, chat: true, reports: true, expenses: true, goals: true, templates: true, nondrug: true, purchase: true, branches: false, bookingfee: true, er: true, store: true, mrd: true } },
+  platinum: { name: "Platinum", maxDoctors: 9999, maxStaff: 9999, fee: 0,     f: { lab: true, diagnostics: true, ip: true, ot: true, insurance: true, homecare: true, mobileunit: true, chat: true, reports: true, expenses: true, goals: true, templates: true, nondrug: true, purchase: true, branches: "addon", bookingfee: true, er: true, store: true, mrd: true } },
 };
 // Price: ₹1,000 a month for each active doctor login, on every plan (no separate hospital fee). GST extra.
 const PER_DOCTOR = 1000;
-const FEATURE_NAMES = { lab: "Lab", diagnostics: "Diagnostics", ip: "Inpatient", ot: "Operation theatre", insurance: "Insurance desk", homecare: "Home care", mobileunit: "Mobile unit", chat: "Patient chat", reports: "Sales reports", expenses: "Expenses ledger", goals: "Sales goals", templates: "Speciality templates", nondrug: "Non-drug items", purchase: "Supplier purchases", branches: "Branches", bookingfee: "Online booking fee" };
+const FEATURE_NAMES = { lab: "Lab", diagnostics: "Diagnostics", ip: "Inpatient", ot: "Operation theatre", insurance: "Insurance desk", homecare: "Home care", mobileunit: "Mobile unit", chat: "Patient chat", reports: "Sales reports", expenses: "Expenses ledger", goals: "Sales goals", templates: "Speciality templates", nondrug: "Non-drug items", purchase: "Supplier purchases", branches: "Branches", bookingfee: "Online booking fee", er: "Emergency", store: "General store", mrd: "Medical records" };
 
 async function planInfo(env) {
   const p = await getSetting(env, "plan", { tier: "platinum", addons: [] }); // new installs start on Platinum (trial) so every feature can be tried
@@ -950,7 +950,15 @@ const REC = {
   goals: { read: ["billing"], write: [], feature: "goals" },
   branches: { read: ["doctor", "staff", "billing", "pharmacy", "lab", "diagnostics"], write: [] },
   packages: { read: ["billing", "staff", "doctor"], write: [] },
+  // Danphe EMR modules (opensource-emr/hospital-management-emr, MIT) added to Rx Clinic
+  er: { read: ["doctor", "staff", "billing"], write: ["doctor", "staff"], feature: "er" },
+  storeitems: { read: ["billing", "staff", "doctor", "pharmacy", "lab", "diagnostics"], write: ["billing"], feature: "store" },
+  storemoves: { read: ["billing"], write: [], feature: "store" },
+  indents: { read: ["billing", "staff", "doctor", "pharmacy", "lab", "diagnostics"], write: ["billing", "staff", "doctor", "pharmacy", "lab", "diagnostics"], feature: "store" },
+  births: { read: ["doctor", "staff", "billing"], write: ["doctor", "staff"], feature: "mrd" },
+  deaths: { read: ["doctor", "staff", "billing"], write: ["doctor"], feature: "mrd" },
 };
+const STORE_DEPTS = ["Wards", "OPD", "Emergency", "Theatre", "Lab", "Diagnostics", "Pharmacy", "Housekeeping", "Kitchen", "Office", "Maintenance"];
 function sanitize(v, depth = 0) {
   if (depth > 5) return null;
   if (typeof v === "string") return v.trim().slice(0, 4000);
@@ -1645,11 +1653,28 @@ async function handle(request, env) {
       if (JSON.stringify(data).length > 60000) throw new HttpError(400, "Too much data in one record");
       const id = typeof body.id === "string" && ID_RE.test(body.id) ? body.id : crypto.randomUUID();
       const old = (await getDoc(env, coll, id)) || { created: Date.now(), createdBy: me.user.name || me.role };
+      const prior = Object.assign({}, old); // as saved, before this edit
       const doc = Object.assign(old, data, { updated: Date.now(), updatedBy: me.user.name || me.role });
       if (!doc.date) doc.date = clinicNow(env).date;
       if (coll === "claims" && !doc.no) doc.no = await nextNo(env, "claim", "CLM");
       if (coll === "homevisits" && !doc.no) doc.no = await nextNo(env, "hv", "HV");
       if (coll === "camps" && !doc.no) doc.no = await nextNo(env, "camp", "CAMP");
+      if (coll === "er" && !doc.no) doc.no = await nextNo(env, "er", "ER");
+      if (coll === "births" && !doc.no) doc.no = await nextNo(env, "birth", "BR");
+      if (coll === "deaths" && !doc.no) doc.no = await nextNo(env, "death", "DR");
+      if (coll === "storeitems") { // stock only changes through /api/store/move and /api/store/issue
+        if (!prior.updatedBy) doc.stock = Math.max(0, Number(data.stock) || 0); else doc.stock = Number(prior.stock) || 0;
+        doc.reorder = Math.max(0, Number(doc.reorder) || 0);
+      }
+      if (coll === "indents") {
+        if (!prior.role) doc.role = me.role;
+        if (prior.status && prior.status !== "requested") throw new HttpError(409, "This requisition has already been " + prior.status);
+        if (!doc.no) doc.no = await nextNo(env, "indent", "IND");
+        doc.status = data.status === "cancelled" ? "cancelled" : "requested";
+        delete doc.issued; delete doc.issuedBy; delete doc.issuedAt;
+        doc.lines = (Array.isArray(doc.lines) ? doc.lines : []).slice(0, 50).map((l) => ({ itemId: clean(l.itemId, 64), name: clean(l.name, 80), unit: clean(l.unit, 20), qty: Math.max(0, Number(l.qty) || 0) })).filter((l) => l.itemId && l.qty > 0);
+        if (!doc.lines.length && doc.status !== "cancelled") throw new HttpError(400, "Add at least one item");
+      }
       await putDoc(env, coll, id, doc);
       return json({ item: Object.assign({ id }, doc) });
     }
@@ -1660,6 +1685,71 @@ async function handle(request, env) {
       await requireUser(env, body.session, cfg.write.length ? cfg.write : ["admin"]);
       await D.prepare("DELETE FROM docs WHERE coll = ? AND id = ?").bind(coll, String(body.id || "")).run();
       return json({ ok: true });
+    }
+
+    // ----- general store (Danphe-style inventory): receive, adjust, issue to departments -----
+    case "/api/store/move": {
+      const me = await requireUser(env, body.session, ["billing"]);
+      await needFeature(env, "store");
+      const id = String(body.itemId || "");
+      const it = await getDoc(env, "storeitems", id);
+      if (!it) throw new HttpError(404, "Item not found");
+      const type = ["receive", "adjust"].includes(body.type) ? body.type : "";
+      if (!type) throw new HttpError(400, "Choose receive or adjust");
+      const qty = Number(body.qty) || 0;
+      if (type === "receive" && qty <= 0) throw new HttpError(400, "Enter the quantity received");
+      const before = Number(it.stock) || 0;
+      const after = type === "receive" ? before + qty : Math.max(0, qty);
+      it.stock = after; it.updated = Date.now();
+      if (type === "receive" && body.rate) it.rate = Math.max(0, Number(body.rate) || 0);
+      await putDoc(env, "storeitems", id, it);
+      const by = me.user.name || me.role;
+      await putDoc(env, "storemoves", crypto.randomUUID(), { date: clinicNow(env).date, created: Date.now(), itemId: id, item: it.name, type, qty: after - before, stock: after,
+        supplier: clean(body.supplier, 80), invoice: clean(body.invoice, 40), rate: Math.max(0, Number(body.rate) || 0), note: clean(body.note, 200), by });
+      return json({ item: Object.assign({ id }, it) });
+    }
+
+    case "/api/store/issue": {
+      const me = await requireUser(env, body.session, ["billing"]);
+      await needFeature(env, "store");
+      const id = String(body.id || "");
+      const ind = await getDoc(env, "indents", id);
+      if (!ind) throw new HttpError(404, "Requisition not found");
+      if (ind.status !== "requested") throw new HttpError(409, "Already " + ind.status);
+      const by = me.user.name || me.role, date = clinicNow(env).date;
+      if (body.reject) { ind.status = "rejected"; ind.issuedBy = by; ind.issuedAt = Date.now(); ind.note = clean(body.note, 200); await putDoc(env, "indents", id, ind); return json({ indent: Object.assign({ id }, ind) }); }
+      const give = {};
+      for (const l of Array.isArray(body.lines) ? body.lines.slice(0, 50) : []) give[String(l.itemId || "")] = Math.max(0, Number(l.qty) || 0);
+      const issued = [];
+      for (const l of ind.lines || []) {
+        const want = give[l.itemId] ?? l.qty;
+        if (!want) { issued.push({ itemId: l.itemId, name: l.name, qty: 0 }); continue; }
+        const it = await getDoc(env, "storeitems", l.itemId);
+        if (!it) { issued.push({ itemId: l.itemId, name: l.name, qty: 0 }); continue; }
+        const q = Math.min(want, Number(it.stock) || 0);
+        it.stock = (Number(it.stock) || 0) - q; it.updated = Date.now();
+        await putDoc(env, "storeitems", l.itemId, it);
+        if (q) await putDoc(env, "storemoves", crypto.randomUUID(), { date, created: Date.now(), itemId: l.itemId, item: it.name, type: "issue", qty: -q, stock: it.stock, dept: ind.dept, indent: ind.no, by });
+        issued.push({ itemId: l.itemId, name: l.name, qty: q });
+      }
+      ind.issued = issued; ind.issuedBy = by; ind.issuedAt = Date.now();
+      ind.status = issued.every((x, i) => x.qty >= (ind.lines[i]?.qty || 0)) ? "issued" : issued.some((x) => x.qty) ? "part issued" : "not available";
+      await putDoc(env, "indents", id, ind);
+      if (ind.createdBy) await notify(env, { to: "role:" + (ind.role || "staff"), title: "Store requisition " + ind.status, body: ind.no + " · " + ind.dept, link: "store" });
+      return json({ indent: Object.assign({ id }, ind) });
+    }
+
+    // ----- medical records (MRD): ICD-10 coding of discharged admissions -----
+    case "/api/mrd/code": {
+      const me = await requireUser(env, body.session, ["doctor", "billing", "staff"]);
+      await needFeature(env, "mrd");
+      const id = String(body.id || "");
+      const a = await getDoc(env, "admissions", id);
+      if (!a) throw new HttpError(404, "Admission not found");
+      const codes = (Array.isArray(body.codes) ? body.codes : []).slice(0, 10).map((c) => ({ code: clean(c.code, 12).toUpperCase(), desc: clean(c.desc, 160), type: c.type === "secondary" ? "secondary" : "principal" })).filter((c) => c.code || c.desc);
+      a.mrd = { codes, procedures: clean(body.procedures, 400), outcome: clean(body.outcome, 40), fileNo: clean(body.fileNo, 30), at: Date.now(), by: me.user.name || me.role };
+      await putDoc(env, "admissions", id, a);
+      return json({ mrd: a.mrd });
     }
 
     // ----- pharmacy: purchases, batches, alerts -----
@@ -2614,7 +2704,8 @@ async function handle(request, env) {
       let list = await listDocs(env, "admissions", "json_extract(data, '$.status') = ?", [status]);
       list = list.sort((a, b) => (status === "admitted" ? a.admittedAt - b.admittedAt : b.dischargedAt - a.dischargedAt)).slice(0, 100);
       const out = [];
-      for (const a of list) { const acc = await ipAccount(env, a); out.push({ id: a.id, no: a.no, patient: a.patient, ward: a.ward, bed: a.bed, doctor: a.doctor, admittedAt: a.admittedAt, dischargedAt: a.dischargedAt || 0, status: a.status, days: acc.days, total: acc.total, advance: acc.advance, due: acc.due }); }
+      for (const a of list) { const acc = await ipAccount(env, a); out.push({ id: a.id, no: a.no, patient: a.patient, ward: a.ward, bed: a.bed, doctor: a.doctor, admittedAt: a.admittedAt, dischargedAt: a.dischargedAt || 0, status: a.status, days: acc.days, total: acc.total, advance: acc.advance, due: acc.due,
+        reason: a.reason || "", diagnosis: a.dischargeSummary?.fields?.["Final diagnosis"] || "", procedures: a.dischargeSummary?.fields?.["Procedures done"] || "", mrd: a.mrd || null }); }
       return json({ admissions: out });
     }
 
@@ -3658,10 +3749,11 @@ let PLANF=null;
 const has=(f)=>!PLANF||PLANF[f]!==false;
 const MENU=[["","Dashboard",["doctor","staff","billing"],null],["beds","Beds",["doctor","staff","billing"],"ip"],["ot","Theatre",["doctor","staff","billing"],"ot"],["followups","Follow-ups",["doctor","staff","billing"],null],
  ["pharmacy","Pharmacy",["pharmacy"],null],["lab","Lab & scans",["lab","diagnostics"],null],["insurance","Insurance",["billing"],"insurance"],["homecare","Home care",["doctor","staff","billing"],"homecare"],
- ["camps","Camps",["doctor","staff","billing"],"mobileunit"],["accounts","Accounts",["billing"],"reports"],["messages","Messages",["doctor","staff","billing"],"chat"]];
+ ["camps","Camps",["doctor","staff","billing"],"mobileunit"],["accounts","Accounts",["billing"],"reports"],["messages","Messages",["doctor","staff","billing"],"chat"],
+ ["er","Emergency",["doctor","staff","billing"],"er"],["store","Store",["doctor","staff","billing","pharmacy","lab","diagnostics"],"store"],["mrd","Records",["doctor","staff","billing"],"mrd"]];
 const canSee=(roles)=>ME.role==="admin"||roles.includes(ME.role);
 async function ensureMe(){
- if(!ME.role){const m=await api("/api/me");ME={name:m.user?.name,role:m.role,branch:m.user?.branch||""};$("#me").textContent=ME.name||"";$("#role").textContent=ROLE[ME.role]||ME.role}
+ if(!ME.role){const m=await api("/api/me");CLIN=m.clinic||{};ME={name:m.user?.name,role:m.role,branch:m.user?.branch||""};$("#me").textContent=ME.name||"";$("#role").textContent=ROLE[ME.role]||ME.role}
  if(!PLANF){try{PLANF=(await api("/api/plan")).plan.features}catch{PLANF={}}}
  drawMenu();
 }
@@ -3949,6 +4041,142 @@ async function aiReadReport(id,btn){const v=C.visit||{},cs=v.caseSheet||{};btn.d
    (j.unreadable?'<p style="color:var(--red)">Not readable: '+esc(j.unreadable)+'</p>':"")+'</div>');
   btn.textContent="AI read again"}catch(e){toast(e.message);btn.textContent="Read with AI"}btn.disabled=false}
 
+
+// ================= modules from Danphe EMR: Emergency, General store, Medical records =================
+let CLIN={};
+const head=()=>'<div style="text-align:center;border-bottom:2px solid #333;margin-bottom:10px;padding-bottom:6px"><h2 style="margin:0">'+esc(CLIN.name||"Rx Clinic")+'</h2><small>'+esc([CLIN.address,CLIN.phone].filter(Boolean).join(" · "))+'</small></div>';
+const row2=(a)=>'<table style="width:100%;border-collapse:collapse">'+a.filter(x=>x[1]!==undefined&&x[1]!=="").map(([k,v])=>'<tr><td style="width:38%;border:1px solid #ccc;padding:5px"><b>'+esc(k)+'</b></td><td style="border:1px solid #ccc;padding:5px;white-space:pre-wrap">'+esc(v)+'</td></tr>').join("")+'</table>';
+function box(title,body,acts){const m=document.createElement("div");m.className="modal";m.innerHTML='<div><h3 style="margin-top:0">'+title+'</h3>'+body+'<div class="acts" style="margin-top:12px">'+acts+'</div></div>';document.body.appendChild(m);m.onclick=(e)=>{if(e.target===m)m.remove()};return m}
+
+// ---------- emergency ----------
+const TRI=["Red","Yellow","Green","Black"];const TRC={Red:"red",Yellow:"amb",Green:"grn",Black:"gry"};const TRL={Red:"Red · immediate",Yellow:"Yellow · urgent",Green:"Green · can wait",Black:"Black · dead on arrival"};
+const DISPO=["Under treatment","Admitted","Discharged home","Referred","LAMA / DAMA","Shifted to theatre","Death"];
+let ERF="active";
+async function pageEmergency(){
+ const L=(await api("/api/rec/list",{coll:"er"})).items;
+ const act=(x)=>!x.outcome||x.outcome==="Under treatment";
+ const S=L.filter(x=>ERF==="all"||(ERF==="active"?act(x):x.date===today())).sort((a,b)=>ERF==="active"?(TRI.indexOf(a.triage)-TRI.indexOf(b.triage))||(a.arrivedAt-b.arrivedAt):(b.arrivedAt||0)-(a.arrivedAt||0));
+ const A=L.filter(act);
+ $("#app").innerHTML=shell("Emergency");const mb=$("#mb");
+ mb.innerHTML=tiles([["In emergency now",A.length,"t4"],["Red",A.filter(x=>x.triage==="Red").length,"t5"],["Yellow",A.filter(x=>x.triage==="Yellow").length,"t2"],["Green",A.filter(x=>x.triage==="Green").length,"t3"],["Today",L.filter(x=>x.date===today()).length,"t1"]])+
+ '<div class="bar2">'+[["active","In emergency"],["today","Today"],["all","All"]].map(([k,l])=>'<button class="chip'+(ERF===k?" on":"")+'" data-f="'+k+'">'+l+'</button>').join(" ")+'<div class="sp"></div><button class="btn p" id="en">New emergency patient</button></div>'+
+ '<div class="tbl-wrap"><table><thead><tr><th>ER no</th><th>Patient</th><th>Complaint</th><th>Triage</th><th>Vitals</th><th>MLC</th><th>Status</th><th></th></tr></thead><tbody>'+(S.map(x=>'<tr data-id="'+x.id+'"><td>'+esc(x.no)+'<br><small>'+tm(x.arrivedAt)+'</small></td><td><b>'+esc(x.name)+'</b><br><small>'+esc([x.age?x.age+" y":"",x.sex].filter(Boolean).join(" "))+' · '+(x.patientId?esc(x.patientId):'<span style="color:var(--amber)">not registered</span>')+'</small></td><td style="max-width:220px">'+esc(x.complaint||"")+'</td><td><span class="pill '+(TRC[x.triage]||"")+'">'+esc(x.triage||"–")+'</span></td><td><small>'+esc([x.bp&&"BP "+x.bp,x.pulse&&"P "+x.pulse,x.spo2&&"SpO₂ "+x.spo2,x.gcs&&"GCS "+x.gcs].filter(Boolean).join(" · "))+'</small></td><td>'+(x.mlc==="Yes"?'<span class="pill red">MLC</span>':"")+'</td><td>'+esc(x.outcome||"Under treatment")+(x.admissionNo?'<br><small>'+esc(x.admissionNo)+'</small>':"")+'</td><td><button class="btn" data-o>Open</button></td></tr>').join("")||'<tr><td colspan="8" class="empty">No emergency patients</td></tr>')+'</tbody></table></div>';
+ $$("[data-f]").forEach(b=>b.onclick=()=>{ERF=b.dataset.f;pageEmergency()});$("#en").onclick=()=>erForm();
+ $$("[data-o]").forEach(b=>b.onclick=()=>erForm(L.find(x=>x.id===b.closest("tr").dataset.id)));
+}
+function erForm(x){const v=x||{};
+ const m=box(x?"Emergency "+esc(v.no):"New emergency patient",'<div id="ef">'+(x?"":fld("pid","Registered patient? Patient ID or mobile (leave empty for a new or unknown patient)"))+
+ '<div class="fr">'+fld("name","Name (or Unknown male / female)",{v:v.name})+fld("age","Age",{v:v.age})+fld("sex","Sex",{opts:["Male","Female","Other"],v:v.sex})+fld("phone","Mobile",{v:v.phone})+fld("broughtBy","Brought by / relation",{v:v.broughtBy})+fld("mode","Arrival",{opts:["Walk-in","108 ambulance","Private ambulance","Police","Referred from hospital"],v:v.mode})+'</div>'+
+ '<div class="fr">'+fld("triage","Triage",{opts:TRI,v:v.triage||"Yellow"})+fld("mlc","Medico-legal case",{opts:["No","Yes"],v:v.mlc||"No"})+fld("mlcNo","MLC no / police station",{v:v.mlcNo})+'</div>'+
+ fld("complaint","Complaint / mechanism of injury",{rows:2,v:v.complaint})+
+ '<div class="fr">'+fld("bp","BP",{v:v.bp})+fld("pulse","Pulse",{v:v.pulse})+fld("rr","RR",{v:v.rr})+fld("spo2","SpO₂ %",{v:v.spo2})+fld("temp","Temp °F",{v:v.temp})+fld("rbs","RBS",{v:v.rbs})+fld("gcs","GCS",{v:v.gcs})+'</div>'+
+ fld("notes","Assessment and treatment given",{rows:4,v:v.notes})+'<div class="fr">'+fld("doctor","Doctor",{v:v.doctor||(ME.role==="doctor"?ME.name:"")})+fld("outcome","Status",{opts:DISPO,v:v.outcome||"Under treatment"})+fld("referredTo","Referred to (if referred)",{v:v.referredTo})+'</div><div id="eai"></div></div>',
+ (x?'<button class="btn" id="ep">Print</button>'+(!v.patientId?'<button class="btn" id="er">Register patient</button>':"")+(!v.admissionNo&&has("ip")?'<button class="btn" id="ea">Admit</button>':""):"")+(isDoc()?'<button class="btn" id="eg">AI first-hour plan</button>':"")+'<button class="btn" id="ec">Close</button><button class="btn p" id="es">Save</button>');
+ const save=async(extra)=>{const f=Object.assign(readForm($("#ef",m)),extra||{});if(!x){if(f.pid){const p=await findPatient(f.pid);f.patientId=p.id;f.name=f.name||p.name;f.age=f.age||p.age;f.sex=p.sex||f.sex;f.phone=f.phone||p.phone}delete f.pid;f.arrivedAt=Date.now()}
+  if(!f.name)throw new Error("Enter a name (Unknown male / female if not known)");return (await api("/api/rec/save",{coll:"er",id:x?.id,item:f})).item};
+ $("#ec",m).onclick=()=>m.remove();
+ $("#es",m).onclick=async()=>{try{const r=await save();m.remove();toast("Saved "+r.no);pageEmergency()}catch(e){toast(e.message)}};
+ $("#er",m)&&($("#er",m).onclick=async()=>{try{const f=readForm($("#ef",m));if(!f.phone)return toast("Enter a mobile number (the attender's is fine) to register");const p=(await api("/api/patients/register",{name:f.name,age:f.age,sex:f.sex,phone:f.phone})).patient;await save({patientId:p.id});m.remove();toast("Registered as "+p.id);pageEmergency()}catch(e){toast(e.message)}});
+ $("#ea",m)&&($("#ea",m).onclick=()=>{if(!v.patientId)return toast("Register the patient first");const w=box("Admit "+esc(v.name),'<div id="af"><div class="fr">'+fld("ward","Ward",{ph:"ICU / General ward"})+fld("bed","Bed")+'</div></div>','<button class="btn" id="ac">Cancel</button><button class="btn p" id="ao">Admit</button>');
+  $("#ac",w).onclick=()=>w.remove();$("#ao",w).onclick=async()=>{const f=readForm($("#af",w));try{const r=await api("/api/ip/admit",{patientId:v.patientId,ward:f.ward,bed:f.bed,doctor:v.doctor||ME.name,reason:"From emergency "+v.no+": "+(v.complaint||"")});await save({outcome:"Admitted",admissionId:r.admission.id,admissionNo:r.admission.no});w.remove();m.remove();toast("Admitted "+r.admission.no);location.hash="ip-"+r.admission.id}catch(e){toast(e.message)}}});
+ $("#ep",m)&&($("#ep",m).onclick=()=>{const f=readForm($("#ef",m));modal('<div class="rep">'+head()+'<h3 style="text-align:center">Emergency record · '+esc(v.no)+'</h3>'+row2([["Arrived",tm(v.arrivedAt)],["Patient",f.name+" · "+[f.age?f.age+" y":"",f.sex].filter(Boolean).join(" ")+(v.patientId?" · "+v.patientId:"")],["Mobile",f.phone],["Brought by",f.broughtBy],["Arrival",f.mode],["Medico-legal case",f.mlc+(f.mlcNo?" · "+f.mlcNo:"")],["Triage",TRL[f.triage]],["Complaint",f.complaint],["Vitals",[f.bp&&"BP "+f.bp,f.pulse&&"Pulse "+f.pulse,f.rr&&"RR "+f.rr,f.spo2&&"SpO2 "+f.spo2+"%",f.temp&&"Temp "+f.temp,f.rbs&&"RBS "+f.rbs,f.gcs&&"GCS "+f.gcs].filter(Boolean).join(" · ")],["Assessment and treatment",f.notes],["Status",f.outcome+(f.referredTo?" · to "+f.referredTo:"")+(v.admissionNo?" · "+v.admissionNo:"")]])+'<p style="text-align:right;margin-top:30px">'+esc(f.doctor||"")+'<br><small>Doctor</small></p></div>')});
+ $("#eg",m)&&($("#eg",m).onclick=async()=>{const f=readForm($("#ef",m));const b=$("#eg",m);b.disabled=true;b.textContent="Thinking…";
+  try{const j=await aiJson("An emergency department patient in India. Suggest a triage category and the first-hour plan for the doctor to check. Age "+f.age+", sex "+f.sex+". Complaint: "+f.complaint+". Vitals: BP "+f.bp+", pulse "+f.pulse+", RR "+f.rr+", SpO2 "+f.spo2+", temp "+f.temp+", RBS "+f.rbs+", GCS "+f.gcs+". Notes: "+f.notes+'. Reply with ONLY JSON: {"triage":"Red|Yellow|Green","why":"","dangerSigns":[""],"immediate":[""],"investigations":[""],"specialistCall":""}');
+   const li=(a)=>(a||[]).filter(Boolean).map(t=>'<li>'+esc(t)+'</li>').join("");
+   $("#eai",m).innerHTML='<div class="panel" style="margin-top:10px"><h3>AI suggestion <small>for the doctor to check</small></h3><div class="pb"><p><span class="pill '+(TRC[j.triage]||"")+'">'+esc(j.triage||"")+'</span> '+esc(j.why||"")+'</p>'+(li(j.dangerSigns)?'<b>Danger signs</b><ul>'+li(j.dangerSigns)+'</ul>':"")+'<b>Immediate</b><ul>'+li(j.immediate)+'</ul><b>Investigations</b><ul>'+li(j.investigations)+'</ul>'+(j.specialistCall?'<b>Call</b> '+esc(j.specialistCall):"")+'</div></div>'}catch(e){toast(e.message)}
+  b.disabled=false;b.textContent="AI first-hour plan"});
+}
+
+// ---------- general store: items, requisitions from departments, issue ----------
+const SDEPTS=["Wards","OPD","Emergency","Theatre","Lab","Diagnostics","Pharmacy","Housekeeping","Kitchen","Office","Maintenance"];
+const SCATS=["Surgical consumables","Linen","Stationery","Housekeeping","Equipment","Kitchen","Maintenance","Other"];
+const IST={requested:"amb",issued:"grn","part issued":"amb","not available":"red",rejected:"red",cancelled:"gry"};
+let STB="indents",SQ="";
+async function pageStore(){
+ const keeper=isBill();const tabs=[["indents","Requisitions"],["items","Stock"]].concat(keeper?[["ledger","Ledger"]]:[]);
+ $("#app").innerHTML=shell("General store",tabs,STB);bindTabs(t=>{STB=t;pageStore()});const mb=$("#mb");
+ const I=(await api("/api/rec/list",{coll:"storeitems"})).items.sort((a,b)=>String(a.name).localeCompare(b.name));
+ const low=I.filter(x=>(+x.stock||0)<=(+x.reorder||0));
+ if(STB==="indents"){const N=(await api("/api/rec/list",{coll:"indents"})).items;
+  mb.innerHTML=tiles([["Waiting to issue",N.filter(x=>x.status==="requested").length,"t2"],["Issued this month",N.filter(x=>x.status!=="requested"&&(x.date||"").slice(0,7)===today().slice(0,7)).length,"t3"],["Items",I.length,"t4"],["Low stock",low.length,"t5"]])+
+  '<div class="bar2"><div class="sp"></div><button class="btn p" id="nn">New requisition</button></div>'+
+  '<div class="tbl-wrap"><table><thead><tr><th>No</th><th>Department</th><th>Items</th><th>Asked by</th><th>Status</th><th></th></tr></thead><tbody>'+(N.map(x=>'<tr data-id="'+x.id+'"><td>'+esc(x.no)+'<br><small>'+dt(x.date)+'</small></td><td>'+esc(x.dept)+'</td><td style="max-width:300px"><small>'+(x.lines||[]).map((l,i)=>esc(l.name)+" × "+l.qty+(x.issued?" → "+(x.issued[i]?.qty??0):"")).join("<br>")+'</small></td><td>'+esc(x.createdBy||"")+'</td><td><span class="pill '+(IST[x.status]||"")+'">'+esc(x.status)+'</span></td><td style="white-space:nowrap">'+(x.status==="requested"&&keeper?'<button class="btn p" data-i>Issue</button> ':"")+(x.status==="requested"?'<button class="btn" data-c>Cancel</button>':"")+'</td></tr>').join("")||'<tr><td colspan="6" class="empty">No requisitions yet</td></tr>')+'</tbody></table></div>';
+  $("#nn").onclick=()=>indentForm(I);
+  $$("[data-c]").forEach(b=>b.onclick=async()=>{try{await api("/api/rec/save",{coll:"indents",id:b.closest("tr").dataset.id,item:{status:"cancelled"}});pageStore()}catch(e){toast(e.message)}});
+  $$("[data-i]").forEach(b=>b.onclick=()=>issueForm(N.find(x=>x.id===b.closest("tr").dataset.id),I))}
+ else if(STB==="items"){const S=I.filter(x=>!SQ||(x.name+" "+(x.category||"")).toLowerCase().includes(SQ.toLowerCase()));
+  mb.innerHTML=tiles([["Items",I.length,"t4"],["Low stock",low.length,"t5"],["Stock value",inr(I.reduce((t,x)=>t+(+x.stock||0)*(+x.rate||0),0)),"t3"]])+
+  (keeper?'<div class="panel" style="margin-bottom:12px"><h3>Add an item</h3><div class="pb" id="sf"><div class="fr">'+fld("name","Item")+fld("category","Category",{opts:SCATS})+fld("unit","Unit",{ph:"piece, box, roll"})+fld("stock","Opening stock")+fld("reorder","Reorder level")+fld("rate","Rate ₹")+'</div><div class="acts"><button class="btn p" id="sa">Add item</button></div></div></div>':"")+
+  '<div class="bar2"><input id="sq" class="chip" placeholder="Search items" value="'+esc(SQ)+'"></div><div class="tbl-wrap"><table><thead><tr><th>Item</th><th>Category</th><th>In stock</th><th>Reorder at</th><th>Rate</th><th></th></tr></thead><tbody>'+(S.map(x=>'<tr data-id="'+x.id+'"><td><b>'+esc(x.name)+'</b></td><td>'+esc(x.category||"")+'</td><td style="'+((+x.stock||0)<=(+x.reorder||0)?"color:var(--red);font-weight:700":"")+'">'+(+x.stock||0)+' '+esc(x.unit||"")+'</td><td>'+(+x.reorder||0)+'</td><td>'+inr(x.rate)+'</td><td style="white-space:nowrap">'+(keeper?'<button class="btn p" data-r>Receive</button> <button class="btn" data-a>Adjust</button>':"")+'</td></tr>').join("")||'<tr><td colspan="6" class="empty">No items yet'+(keeper?"":". The store keeper (Billing) adds them.")+'</td></tr>')+'</tbody></table></div>';
+  $("#sq").onchange=e=>{SQ=e.target.value;pageStore()};
+  $("#sa")&&($("#sa").onclick=async()=>{const f=readForm($("#sf"));if(!f.name)return toast("Enter the item");f.stock=+f.stock||0;f.reorder=+f.reorder||0;f.rate=+f.rate||0;try{await api("/api/rec/save",{coll:"storeitems",item:f});toast("Added");pageStore()}catch(e){toast(e.message)}});
+  $$("[data-r],[data-a]").forEach(b=>b.onclick=()=>{const it=I.find(x=>x.id===b.closest("tr").dataset.id),rc="r" in b.dataset;
+   const w=box((rc?"Receive ":"Count / adjust ")+esc(it.name),'<div id="mf"><p>In stock now: <b>'+(+it.stock||0)+' '+esc(it.unit||"")+'</b></p><div class="fr">'+fld("qty",rc?"Quantity received":"Actual count now")+(rc?fld("rate","Rate ₹",{v:it.rate||""})+fld("supplier","Supplier")+fld("invoice","Invoice no"):"")+'</div>'+fld("note","Note",{rows:2})+'</div>','<button class="btn" id="mc">Cancel</button><button class="btn p" id="ms">Save</button>');
+   $("#mc",w).onclick=()=>w.remove();$("#ms",w).onclick=async()=>{const f=readForm($("#mf",w));if(f.qty==="")return toast("Enter the quantity");try{await api("/api/store/move",Object.assign(f,{itemId:it.id,type:rc?"receive":"adjust"}));w.remove();toast("Stock updated");pageStore()}catch(e){toast(e.message)}}})}
+ else{const M=(await api("/api/rec/list",{coll:"storemoves"})).items;
+  mb.innerHTML=panel("Stock ledger",["Date","Item","Movement","Qty","Balance","Details","By"],M.map(x=>'<tr><td>'+tm(x.created)+'</td><td>'+esc(x.item)+'</td><td>'+esc(x.type)+'</td><td style="color:'+(x.qty<0?"var(--red)":"var(--green)")+'">'+(x.qty>0?"+":"")+x.qty+'</td><td>'+x.stock+'</td><td><small>'+esc([x.dept,x.indent,x.supplier,x.invoice,x.note].filter(Boolean).join(" · "))+'</small></td><td>'+esc(x.by)+'</td></tr>'),"No movements yet")}
+}
+function indentForm(I){if(!I.length)return toast("The store has no items yet");
+ const line=()=>'<div class="fr il"><label class="f">Item<select name="itemId">'+I.map(x=>'<option value="'+x.id+'">'+esc(x.name)+' ('+(+x.stock||0)+' '+esc(x.unit||"")+')</option>').join("")+'</select></label><label class="f">Quantity<input name="qty" type="number" min="1" value="1"></label></div>';
+ const m=box("New requisition",'<div id="nf"><div class="fr">'+fld("dept","For department",{opts:SDEPTS})+fld("note","Note")+'</div><div id="ls">'+line()+'</div><button class="btn" id="al">Add another item</button></div>','<button class="btn" id="nc">Cancel</button><button class="btn p" id="ns">Send to store</button>');
+ $("#al",m).onclick=()=>$("#ls",m).insertAdjacentHTML("beforeend",line());$("#nc",m).onclick=()=>m.remove();
+ $("#ns",m).onclick=async()=>{const lines=$$(".il",m).map(r=>{const id=$("select",r).value,it=I.find(x=>x.id===id);return{itemId:id,name:it.name,unit:it.unit||"",qty:+$("input",r).value||0}}).filter(l=>l.qty>0);
+  try{const r=await api("/api/rec/save",{coll:"indents",item:{dept:$('select[name=dept]',m).value,note:$('input[name=note]',m).value,lines}});m.remove();toast("Requisition "+r.item.no+" sent");pageStore()}catch(e){toast(e.message)}}}
+function issueForm(x,I){
+ const m=box("Issue "+esc(x.no)+" · "+esc(x.dept),'<div id="if"><table><thead><tr><th>Item</th><th>Asked</th><th>In stock</th><th>Issue</th></tr></thead><tbody>'+(x.lines||[]).map(l=>{const it=I.find(i=>i.id===l.itemId)||{};const st=+it.stock||0;return '<tr><td>'+esc(l.name)+'</td><td>'+l.qty+'</td><td>'+st+'</td><td><input type="number" min="0" data-q="'+l.itemId+'" value="'+Math.min(l.qty,st)+'" style="width:80px"></td></tr>'}).join("")+'</tbody></table>'+(x.note?'<p><small>Note: '+esc(x.note)+'</small></p>':"")+'</div>',
+ '<button class="btn" id="xc">Close</button><button class="btn d" id="xr">Reject</button><button class="btn p" id="xi">Issue</button>');
+ $("#xc",m).onclick=()=>m.remove();
+ $("#xr",m).onclick=async()=>{try{await api("/api/store/issue",{id:x.id,reject:true});m.remove();pageStore()}catch(e){toast(e.message)}};
+ $("#xi",m).onclick=async()=>{const lines=$$("[data-q]",m).map(i=>({itemId:i.dataset.q,qty:+i.value||0}));try{const r=await api("/api/store/issue",{id:x.id,lines});m.remove();toast(x.no+": "+r.indent.status);pageStore()}catch(e){toast(e.message)}}}
+
+// ---------- medical records: ICD-10 coding, births, deaths ----------
+const OUTC=["Recovered","Improved","Referred","LAMA / DAMA","Absconded","Died"];
+let MTB="coding",MCF="todo";
+async function pageMrd(){
+ $("#app").innerHTML=shell("Medical records",[["coding","ICD-10 coding"],["births","Births"],["deaths","Deaths"]],MTB);bindTabs(t=>{MTB=t;pageMrd()});const mb=$("#mb");
+ if(MTB==="coding"){const L=has("ip")?(await api("/api/ip/list",{status:"discharged"})).admissions:[];const S=L.filter(a=>MCF==="all"||(MCF==="todo"?!a.mrd:!!a.mrd));
+  mb.innerHTML=tiles([["Discharged (last 100)",L.length,"t4"],["Not coded",L.filter(a=>!a.mrd).length,"t2"],["Coded",L.filter(a=>a.mrd).length,"t3"],["Deaths",L.filter(a=>a.mrd?.outcome==="Died").length,"t5"]])+
+  '<div class="bar2">'+[["todo","Not coded"],["done","Coded"],["all","All"]].map(([k,l])=>'<button class="chip'+(MCF===k?" on":"")+'" data-f="'+k+'">'+l+'</button>').join(" ")+'</div>'+
+  '<div class="tbl-wrap"><table><thead><tr><th>IP no</th><th>Patient</th><th>Discharged</th><th>Diagnosis</th><th>ICD-10</th><th>Outcome</th><th></th></tr></thead><tbody>'+(S.map(a=>'<tr data-id="'+a.id+'"><td>'+esc(a.no)+(a.mrd?.fileNo?'<br><small>File '+esc(a.mrd.fileNo)+'</small>':"")+'</td><td>'+esc(a.patient?.name)+'<br><small>'+esc(a.patient?.id||"")+'</small></td><td>'+tm(a.dischargedAt)+'</td><td style="max-width:240px">'+esc(a.diagnosis||a.reason||"")+'</td><td>'+(a.mrd?(a.mrd.codes||[]).map(c=>'<b>'+esc(c.code)+'</b> '+esc(c.desc)).join("<br>"):'<span class="pill amb">To code</span>')+'</td><td>'+esc(a.mrd?.outcome||"")+'</td><td><button class="btn" data-o>'+(a.mrd?"Edit":"Code")+'</button></td></tr>').join("")||'<tr><td colspan="7" class="empty">'+(has("ip")?"Nothing here":"Inpatient is not in your plan")+'</td></tr>')+'</tbody></table></div>';
+  $$("[data-f]").forEach(b=>b.onclick=()=>{MCF=b.dataset.f;pageMrd()});$$("[data-o]").forEach(b=>b.onclick=()=>codeForm(S.find(a=>a.id===b.closest("tr").dataset.id)))}
+ else if(MTB==="births"){const L=(await api("/api/rec/list",{coll:"births"})).items;
+  mb.innerHTML='<div class="bar2">'+tiles([["Births this month",L.filter(x=>(x.date||"").slice(0,7)===today().slice(0,7)).length,"t3"],["Total recorded",L.length,"t4"]])+'<div class="sp"></div><button class="btn p" id="bn">Record a birth</button></div>'+
+  panel("Birth register",["No","Date and time","Mother","Baby","Weight","Delivery",""],L.map(x=>'<tr data-id="'+x.id+'"><td>'+esc(x.no)+'</td><td>'+dt(x.date)+' '+esc(x.time||"")+'</td><td>'+esc(x.mother)+'<br><small>'+esc(x.motherId||"")+'</small></td><td>'+esc(x.sex)+' · '+esc(x.birth||"Live birth")+'</td><td>'+esc(x.weight||"")+' kg</td><td>'+esc(x.delivery||"")+'</td><td><button class="btn" data-o>Open</button></td></tr>'),"No births recorded");
+  $("#bn").onclick=()=>birthForm();$$("[data-o]").forEach(b=>b.onclick=()=>birthForm(L.find(x=>x.id===b.closest("tr").dataset.id)))}
+ else{const L=(await api("/api/rec/list",{coll:"deaths"})).items;
+  mb.innerHTML='<div class="bar2">'+tiles([["Deaths this month",L.filter(x=>(x.date||"").slice(0,7)===today().slice(0,7)).length,"t5"],["Total recorded",L.length,"t4"]])+'<div class="sp"></div>'+(isDoc()?'<button class="btn p" id="dn">Record a death</button>':"")+'</div>'+
+  panel("Death register",["No","Date and time","Name","Age / sex","Cause (a)","MLC",""],L.map(x=>'<tr data-id="'+x.id+'"><td>'+esc(x.no)+'</td><td>'+dt(x.date)+' '+esc(x.time||"")+'</td><td>'+esc(x.name)+'<br><small>'+esc(x.patientId||"")+'</small></td><td>'+esc([x.age,x.sex].filter(Boolean).join(" / "))+'</td><td>'+esc(x.causeA||"")+'</td><td>'+(x.mlc==="Yes"?'<span class="pill red">MLC</span>':"")+'</td><td><button class="btn" data-o>Open</button></td></tr>'),"No deaths recorded");
+  $("#dn")&&($("#dn").onclick=()=>deathForm());$$("[data-o]").forEach(b=>b.onclick=()=>deathForm(L.find(x=>x.id===b.closest("tr").dataset.id)))}
+}
+function codeForm(a){const r=a.mrd||{},c=r.codes||[];const cl=(i,t)=>'<div class="fr">'+fld("c"+i,(t==="principal"?"Principal":"Secondary")+" ICD-10 code",{v:c[i]?.code,ph:t==="principal"?"K80.1":""})+fld("d"+i,"Description",{v:c[i]?.desc})+'</div>';
+ const m=box("ICD-10 coding · "+esc(a.no),'<p><b>'+esc(a.patient?.name)+'</b> · '+esc(a.patient?.id||"")+'<br>Diagnosis: '+esc(a.diagnosis||a.reason||"not written")+(a.procedures?'<br>Procedures: '+esc(a.procedures):"")+'</p><div id="cf"><div class="fr">'+fld("fileNo","MRD file no",{v:r.fileNo})+fld("outcome","Outcome",{opts:OUTC,v:r.outcome})+'</div>'+cl(0,"principal")+cl(1)+cl(2)+cl(3)+fld("procedures","Procedures (ICD-10-PCS / ICD-9-CM, or in words)",{rows:2,v:r.procedures||a.procedures})+'</div>',
+ (isDoc()?'<button class="btn" id="ai">Suggest codes with AI</button>':"")+'<button class="btn" id="cc">Cancel</button><button class="btn p" id="cs">Save</button>');
+ $("#cc",m).onclick=()=>m.remove();
+ $("#ai",m)&&($("#ai",m).onclick=async()=>{const b=$("#ai",m);b.disabled=true;b.textContent="Coding…";
+  try{const j=await aiJson("Give WHO ICD-10 codes for this inpatient episode, for a medical records officer to check. Diagnosis: "+(a.diagnosis||a.reason)+". Procedures: "+(a.procedures||"none")+'. Reply with ONLY JSON: {"principal":{"code":"","desc":""},"secondary":[{"code":"","desc":""}],"procedures":""}');
+   const all=[j.principal].concat(j.secondary||[]).filter(Boolean).slice(0,4);all.forEach((x,i)=>{const ci=$('input[name=c'+i+']',m),di=$('input[name=d'+i+']',m);if(!ci.value)ci.value=x.code||"";if(!di.value)di.value=x.desc||""});
+   const pt=$('textarea[name=procedures]',m);if(!pt.value&&j.procedures)pt.value=j.procedures;toast("Filled in. Check each code.")}catch(e){toast(e.message)}b.disabled=false;b.textContent="Suggest codes with AI"});
+ $("#cs",m).onclick=async()=>{const f=readForm($("#cf",m));const codes=[0,1,2,3].map(i=>({code:f["c"+i],desc:f["d"+i],type:i?"secondary":"principal"})).filter(x=>x.code||x.desc);
+  try{await api("/api/mrd/code",{id:a.id,codes,procedures:f.procedures,outcome:f.outcome,fileNo:f.fileNo});m.remove();toast("Coded");pageMrd()}catch(e){toast(e.message)}}}
+function birthForm(x){const v=x||{};
+ const m=box(x?"Birth "+esc(v.no):"Record a birth",'<div id="bf">'+(x?"":fld("pid","Mother's Patient ID or mobile"))+'<div class="fr">'+fld("mother","Mother's name",{v:v.mother})+fld("motherAge","Mother's age",{v:v.motherAge})+fld("father","Father's name",{v:v.father})+fld("phone","Mobile",{v:v.phone})+'</div>'+fld("address","Address",{rows:2,v:v.address})+
+ '<div class="fr">'+fld("date","Date of birth",{type:"date",v:v.date||today()})+fld("time","Time",{type:"time",v:v.time})+fld("sex","Baby's sex",{opts:["Male","Female","Ambiguous"],v:v.sex})+fld("weight","Weight (kg)",{v:v.weight})+fld("birth","Live / still birth",{opts:["Live birth","Still birth"],v:v.birth})+fld("gest","Gestation (weeks)",{v:v.gest})+fld("delivery","Type of delivery",{opts:["Normal vaginal","Assisted (forceps / vacuum)","LSCS"],v:v.delivery})+fld("order","Birth order",{v:v.order})+fld("apgar","APGAR 1 / 5 min",{v:v.apgar})+fld("attended","Attended by",{v:v.attended||ME.name})+'</div>'+fld("notes","Notes",{rows:2,v:v.notes})+'</div>',
+ (x?'<button class="btn" id="bp">Print birth report</button>':"")+'<button class="btn" id="bc">Close</button><button class="btn p" id="bs">Save</button>');
+ $("#bc",m).onclick=()=>m.remove();
+ $("#bs",m).onclick=async()=>{const f=readForm($("#bf",m));try{if(f.pid){const p=await findPatient(f.pid);f.motherId=p.id;f.mother=f.mother||p.name;f.phone=f.phone||p.phone;f.address=f.address||p.address||""}delete f.pid;if(!f.mother)return toast("Enter the mother's name");await api("/api/rec/save",{coll:"births",id:x?.id,item:f});m.remove();toast("Saved");pageMrd()}catch(e){toast(e.message)}};
+ $("#bp",m)&&($("#bp",m).onclick=()=>{const f=readForm($("#bf",m));modal('<div class="rep">'+head()+'<h3 style="text-align:center">Report of birth · '+esc(v.no)+'</h3><p style="text-align:center"><small>For the Registrar of Births and Deaths (to be reported within 21 days)</small></p>'+row2([["Date and time of birth",dt(f.date)+" "+f.time],["Sex of child",f.sex],["Live / still birth",f.birth],["Weight at birth",f.weight?f.weight+" kg":""],["Gestation",f.gest?f.gest+" weeks":""],["Type of delivery",f.delivery],["Birth order",f.order],["Mother",f.mother+(f.motherAge?", "+f.motherAge+" y":"")+(v.motherId?" · "+v.motherId:"")],["Father",f.father],["Address",f.address],["Place of birth",CLIN.name||"Hospital"],["Attended by",f.attended]])+'<p style="text-align:right;margin-top:36px">Signature and seal<br><small>'+esc(f.attended||"")+'</small></p></div>')});
+}
+function deathForm(x){const v=x||{};const ro=!isDoc();
+ const m=box(x?"Death "+esc(v.no):"Record a death",'<div id="df">'+(x?"":fld("pid","Patient ID or mobile (if registered)"))+'<div class="fr">'+fld("name","Name",{v:v.name})+fld("age","Age",{v:v.age})+fld("sex","Sex",{opts:["Male","Female","Other"],v:v.sex})+fld("relative","Father / husband name",{v:v.relative})+'</div>'+fld("address","Address",{rows:2,v:v.address})+
+ '<div class="fr">'+fld("date","Date of death",{type:"date",v:v.date||today()})+fld("time","Time",{type:"time",v:v.time})+fld("place","Place",{opts:["Ward","ICU","Emergency","Theatre","Brought dead"],v:v.place})+fld("ipNo","IP / ER no",{v:v.ipNo})+fld("mlc","Medico-legal case",{opts:["No","Yes"],v:v.mlc||"No"})+fld("manner","Manner of death",{opts:["Natural","Accident","Suicide","Homicide","Pending investigation"],v:v.manner})+'</div>'+
+ '<h4 style="margin:10px 0 4px">Cause of death · Part I</h4><div class="fr">'+fld("causeA","(a) Immediate cause",{v:v.causeA})+fld("intA","Interval",{v:v.intA})+'</div><div class="fr">'+fld("causeB","(b) Due to",{v:v.causeB})+fld("intB","Interval",{v:v.intB})+'</div><div class="fr">'+fld("causeC","(c) Due to (underlying cause)",{v:v.causeC})+fld("intC","Interval",{v:v.intC})+'</div>'+
+ fld("part2","Part II · other significant conditions",{rows:2,v:v.part2})+'<div class="fr">'+fld("certifiedBy","Certified by",{v:v.certifiedBy||(isDoc()?ME.name:"")})+fld("regNo","Registration no",{v:v.regNo})+'</div></div>',
+ (x?'<button class="btn" id="dp">Print certificate</button>':"")+'<button class="btn" id="dc">Close</button>'+(ro?"":'<button class="btn p" id="ds">Save</button>'));
+ $("#dc",m).onclick=()=>m.remove();
+ $("#ds",m)&&($("#ds",m).onclick=async()=>{const f=readForm($("#df",m));try{if(f.pid){const p=await findPatient(f.pid);f.patientId=p.id;f.name=f.name||p.name;f.age=f.age||p.age;f.sex=p.sex||f.sex;f.address=f.address||p.address||""}delete f.pid;if(!f.name)return toast("Enter the name");if(!f.causeA)return toast("Enter the immediate cause");await api("/api/rec/save",{coll:"deaths",id:x?.id,item:f});m.remove();toast("Saved");pageMrd()}catch(e){toast(e.message)}});
+ $("#dp",m)&&($("#dp",m).onclick=()=>{const f=readForm($("#df",m));modal('<div class="rep">'+head()+'<h3 style="text-align:center">Medical certificate of cause of death · '+esc(v.no)+'</h3><p style="text-align:center"><small>Hospital in-patient death (Form 4 style) · for the Registrar of Births and Deaths</small></p>'+row2([["Name of deceased",f.name+(v.patientId?" · "+v.patientId:"")],["Age / sex",[f.age,f.sex].filter(Boolean).join(" / ")],["Father / husband",f.relative],["Address",f.address],["Date and time of death",dt(f.date)+" "+f.time],["Place",f.place+(f.ipNo?" · "+f.ipNo:"")],["I (a) Immediate cause",f.causeA+(f.intA?" · interval "+f.intA:"")],["(b) Due to",f.causeB+(f.intB?" · interval "+f.intB:"")],["(c) Underlying cause",f.causeC+(f.intC?" · interval "+f.intC:"")],["II Other significant conditions",f.part2],["Manner of death",f.manner],["Medico-legal case",f.mlc]])+'<p style="text-align:right;margin-top:36px">'+esc(f.certifiedBy||"")+(f.regNo?"<br><small>Reg. no "+esc(f.regNo)+"</small>":"")+'<br><small>Signature and seal of the certifying doctor</small></p></div>')});
+}
+
 // ---------- routing ----------
 route=async function(){
  const h=location.hash;let m;
@@ -3961,6 +4189,7 @@ route=async function(){
  if(h==="#insurance")return await pageInsurance();if(h==="#homecare")return await pageHomecare();if(h==="#accounts")return await pageAccounts();
  if((m=h.match(/^#camps-(.+)$/)))return await campView(m[1]);if(h==="#camps")return await pageCamps();
  if((m=h.match(/^#msg-(.+)$/)))return await pageMessages(m[1]);if(h==="#messages")return await pageMessages();
+ if(h==="#er")return await pageEmergency();if(h==="#store")return await pageStore();if(h==="#mrd")return await pageMrd();
  if(ME.role==="pharmacy")return await pagePharmacy();if(ME.role==="lab"||ME.role==="diagnostics")return await pageLab();
  return await dashboard()}catch(e){$("#app").innerHTML='<div class="empty">'+esc(e.message)+'</div>'}
 };

@@ -14,6 +14,9 @@ Video calls are built in, using the same engine as **SRK Meet** (LiveKit): the d
 - **Voice check-in in six languages:** English, Tamil, Hindi, Telugu, Kannada, Malayalam. Questions are read aloud and the patient can tap the mic to speak the answer.
 - **Post-op orders with AI:** in the theatre record, *Suggest with AI* fills fluids, antibiotics, analgesia, drains, mobilisation, diet and investigations from the operation notes and allergy, for the surgeon to edit.
 - **Patient-data guard (OpenMed):** before any text goes to the AI, names, places, phone, Aadhaar, Patient ID and hospital numbers are swapped for placeholders like `[NAME_1]`, and put back in the AI's answer. The [OpenMed](https://github.com/maziyarpanahi/openmed) model (≈70 MB, downloaded once) runs on the doctor's phone or computer, so the note is never sent anywhere to be checked. The server also strips phone, Aadhaar, Patient ID, e-mail and "Mr./Mrs. Name" from every AI call as a safety net. Tap 🛡️ in the HMIS top bar to see its status or switch it off. Report photos/PDFs go to the AI as images, so names printed on them are not hidden.
+- **Emergency (from Danphe EMR):** emergency register with Red / Yellow / Green / Black triage, vitals and GCS, medico-legal (MLC) flag, unknown patients, *AI first-hour plan* for the doctor, register the patient, admit straight to a bed, printable emergency record.
+- **General store (from Danphe EMR):** non-pharmacy items (linen, consumables, stationery, housekeeping…), receive and stock-count, low-stock alerts, requisitions from any department, issue or part-issue by the store keeper (Billing / Admin), stock ledger.
+- **Medical records (from Danphe EMR):** ICD-10 coding of every discharged admission (with *Suggest codes with AI*), MRD file number and outcome, birth register with a printable birth report, death register with a Form 4-style cause-of-death certificate (doctors only).
 - **Plans:** Bronze, Silver, Gold, Platinum at ₹1,000 per doctor login per month (GST extra).
 
 ## How it fits together
@@ -87,3 +90,7 @@ Patient records live in your own Cloudflare D1 database, and video goes through 
 `/openmed-guard` holds the source; the built file `server/public/openmed/guard.js` is served by the worker as a static file
 (`[assets]` in `wrangler.toml`). To rebuild after changing it: `cd openmed-guard && npm install --ignore-scripts && npm run build`, then commit.
 OpenMed is Apache-2.0 (Copyright Maziyar Panahi); see `server/public/openmed/NOTICE.txt`. It is a privacy helper, not a guarantee: doctors should still avoid typing patient identifiers into free-text notes where they are not needed.
+
+## Credits
+
+The Emergency, General store and Medical records modules follow the design of [Danphe EMR](https://github.com/opensource-emr/hospital-management-emr) (MIT licence). They were written fresh for Rx Clinic; no Danphe code is included.
