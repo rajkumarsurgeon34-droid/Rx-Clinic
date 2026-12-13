@@ -1,7 +1,16 @@
 package com.shazverse.rxclinic.ui
 
 import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.File
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.print.PrintAttributes
@@ -37,6 +46,38 @@ object Printer {
             }
         }
         wv.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+    }
+}
+
+/** Saves a file made by the HMIS page (e.g. a Word document) to Downloads/Rx Clinic and offers to open it. */
+object FileSaver {
+    fun save(context: Context, name: String, mime: String, b64: String) {
+        val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return
+        val safe = name.replace(Regex("[^A-Za-z0-9 ._-]"), "_").take(100).ifBlank { "Rx Clinic.doc" }
+        var uri: Uri? = null
+        var where = "Downloads/Rx Clinic"
+        if (Build.VERSION.SDK_INT >= 29) {
+            runCatching {
+                val v = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safe)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Rx Clinic")
+                }
+                uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)?.also { u ->
+                    context.contentResolver.openOutputStream(u)?.use { it.write(bytes) }
+                }
+            }
+        }
+        if (uri == null) {
+            val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val f = File(dir, safe).apply { writeBytes(bytes) }
+            uri = FileProvider.getUriForFile(context, context.packageName + ".files", f)
+            where = "the app (share it to keep a copy)"
+        }
+        Toast.makeText(context, "Saved $safe to $where", Toast.LENGTH_LONG).show()
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(Intent.createChooser(view, "Open with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     }
 }
 

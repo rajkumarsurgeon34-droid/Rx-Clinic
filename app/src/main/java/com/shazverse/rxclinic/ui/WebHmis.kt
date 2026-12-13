@@ -85,6 +85,7 @@ fun HmisWebScreen(vm: CallViewModel, start: String = "", onTools: () -> Unit, on
                             pm.print(title, w.createPrintDocumentAdapter(title), android.print.PrintAttributes.Builder().setMediaSize(android.print.PrintAttributes.MediaSize.ISO_A4).build())
                         } } }
                         @JavascriptInterface fun printHtml(html: String) { main.post { Printer.print(ctx, "Rx Clinic", html) } }
+                        @JavascriptInterface fun saveFile(name: String, mime: String, b64: String) { main.post { FileSaver.save(ctx, name, mime, b64) } }
                         @JavascriptInterface fun openLink(url: String) { main.post { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } } }
                         @JavascriptInterface fun tools() { main.post { toolsCb() } }
                     }, "RxApp")
