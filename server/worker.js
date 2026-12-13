@@ -278,6 +278,25 @@ function normAadhaar(v) {
   return n;
 }
 
+// Health card ID: a stable, unique, non-guessable ID per hospital, made from the Aadhaar (keyed hash) or, without
+// Aadhaar, the mobile number and name. The same Aadhaar always gets the same card ID; it cannot be turned back into the Aadhaar.
+const CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+async function makeCardId(env, p) {
+  const basis = p.aadhaarKey ? "a:" + p.aadhaarKey : "p:" + (p.phone || "") + ":" + String(p.name || "").toLowerCase().replace(/[^a-z]/g, "") + ":" + (p.created || "");
+  for (let salt = 0; salt < 6; salt++) {
+    const h = await hmac(secret(env), "card:" + basis + (salt ? ":" + salt : ""));
+    let c = ""; for (let i = 0; i < 8; i++) c += CROCK[h[i] % 32];
+    let sum = 0; for (const ch of c) sum = (sum * 7 + CROCK.indexOf(ch)) % 32;
+    const id = "RXH-" + c.slice(0, 4) + "-" + c.slice(4) + CROCK[sum];
+    const clash = (await listDocs(env, "patients", "json_extract(data, '$.card') = ?", [id])).filter((x) => x.aadhaarKey !== p.aadhaarKey || !p.aadhaarKey);
+    if (!clash.length) return id;
+  }
+  throw new HttpError(500, "Could not make a health card ID");
+}
+async function ensureCard(env, id, p) { if (!p.card) { p.card = await makeCardId(env, p); await putDoc(env, "patients", id, p); } return p.card; }
+function maskEmail(e) { const [a, b] = String(e || "").split("@"); return b ? a.slice(0, 2) + "***@" + b : ""; }
+function validEmail(e) { e = String(e || "").trim().toLowerCase(); if (e && !/^[^\s@]{1,64}@[^\s@]{1,190}\.[a-z]{2,}$/.test(e)) throw new HttpError(400, "That email address does not look right"); return e; }
+
 async function nextPatientId(env) {
   const r = await (await db(env)).prepare("INSERT INTO settings (k, v) VALUES ('patient_seq', '100001') ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1 RETURNING v").first();
   return "RX" + r.v;
@@ -285,7 +304,7 @@ async function nextPatientId(env) {
 
 function publicPatient(id, p) {
   return { id, name: p.name, age: p.age || "", sex: p.sex || "", phone: p.phone || "", aadhaar: p.aadhaarLast4 ? "XXXX XXXX " + p.aadhaarLast4 : "",
-    address: p.address || "", hasLogin: !!p.passHash, created: p.created || 0 };
+    address: p.address || "", hasLogin: !!p.passHash, created: p.created || 0, card: p.card || "", email: p.email || "" };
 }
 
 async function patientByAadhaar(env, n) {
@@ -310,7 +329,9 @@ async function createPatient(env, b, createdBy, password) {
     name, age: clean(b.age, 3), sex: clean(b.sex, 10), phone, address: clean(b.address, 200),
     aadhaarKey: aadhaar ? await aadhaarKey(env, aadhaar) : "", aadhaarLast4: aadhaar ? aadhaar.slice(-4) : "",
     passHash: password ? await hashPassword(validPassword(password)) : "", ver: 0, active: true, created: Date.now(), createdBy,
+    email: validEmail(b.email),
   };
+  p.card = await makeCardId(env, p);
   await putDoc(env, "patients", id, p);
   return { id, p };
 }
@@ -319,6 +340,9 @@ async function createPatient(env, b, createdBy, password) {
 async function patientsForLogin(env, login) {
   const t = String(login || "").trim().toUpperCase().replace(/\s/g, "");
   if (/^RX\d{6,}$/.test(t)) { const p = await getDoc(env, "patients", t); return p ? [Object.assign({ id: t }, p)] : []; }
+  const cm = t.replace(/-/g, "").match(/^RXH([0-9A-Z]{9})$/);
+  if (cm) return listDocs(env, "patients", "json_extract(data, '$.card') = ?", ["RXH-" + cm[1].slice(0, 4) + "-" + cm[1].slice(4)]);
+  if (/^[^@\s]+@[^@\s]+$/.test(String(login || "").trim())) return listDocs(env, "patients", "json_extract(data, '$.email') = ?", [String(login).trim().toLowerCase()]);
   const d = t.replace(/\D/g, "");
   if (d.length === 12) { const p = validAadhaar(d) ? await patientByAadhaar(env, d) : null; return p ? [p] : []; }
   if (d.length >= 10) return listDocs(env, "patients", "json_extract(data, '$.phone') = ?", [d.slice(-10)]);
@@ -687,6 +711,27 @@ const CALL_TEXT = {
   ml: { msg: (n, c, d, dt) => `നമസ്കാരം ${n}. ഇത് ${c} ആണ്. നിങ്ങളുടെ റിവ്യൂ സന്ദർശനം ${dt} ന് ആണ്. നിങ്ങൾ വരുമെങ്കിൽ 1 അമർത്തുക. മറ്റൊരു തീയതി വേണമെങ്കിൽ 2 അമർത്തുക. വീണ്ടും കേൾക്കാൻ 3 അമർത്തുക.`, yes: "നന്ദി. അപ്പോൾ കാണാം.", no: "നന്ദി. മറ്റൊരു തീയതിക്കായി ഞങ്ങളുടെ ജീവനക്കാർ നിങ്ങളെ വിളിക്കും.", none: "മറുപടി ലഭിച്ചില്ല. സഹായം വേണമെങ്കിൽ ക്ലിനിക്കിനെ വിളിക്കുക. നന്ദി." },
 };
 const twilioReady = (env) => !!(env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN && env.TWILIO_FROM);
+
+// Sends a one-time code. SMS: MSG91 (DLT template, best for India) or Twilio. WhatsApp: an approved
+// "authentication" template (WHATSAPP_OTP_TEMPLATE), else plain text. Email: Resend (RESEND_API_KEY, EMAIL_FROM).
+async function sendCode(env, channel, to, text, code, clinic) {
+  let r;
+  if (channel === "email") {
+    r = await fetch("https://api.resend.com/emails", { method: "POST", headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({ from: env.EMAIL_FROM, to: [to], subject: `${code} is your ${clinic} code`, text,
+        html: `<div style="font:16px system-ui;max-width:420px"><p>Your code to see your reports at <b>${clinic.replace(/[<>&]/g, "")}</b>:</p><p style="font:700 32px ui-monospace,monospace;letter-spacing:6px;color:#0f5f6b">${code}</p><p style="color:#5b6f73">Valid for 10 minutes. Do not share it with anyone, including hospital staff.</p></div>` }) });
+  } else if (channel === "whatsapp") {
+    const tpl = env.WHATSAPP_OTP_TEMPLATE;
+    const msg = tpl ? { type: "template", template: { name: tpl, language: { code: env.WHATSAPP_OTP_LANG || "en" }, components: [{ type: "body", parameters: [{ type: "text", text: code }] }, { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: code }] }] } } : { type: "text", text: { body: text } };
+    r = await fetch(`https://graph.facebook.com/v20.0/${env.WHATSAPP_PHONE_ID}/messages`, { method: "POST", headers: { authorization: `Bearer ${env.WHATSAPP_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ messaging_product: "whatsapp", to: "91" + to, ...msg }) });
+  } else if (env.MSG91_AUTHKEY) {
+    r = await fetch("https://control.msg91.com/api/v5/otp?" + new URLSearchParams({ template_id: env.MSG91_TEMPLATE_ID || "", mobile: "91" + to, otp: code }), { method: "POST", headers: { authkey: env.MSG91_AUTHKEY, "content-type": "application/json" }, body: "{}" });
+  } else {
+    r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Messages.json`, { method: "POST", headers: { authorization: "Basic " + btoa(env.TWILIO_ACCOUNT_SID + ":" + env.TWILIO_AUTH_TOKEN), "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ To: "+91" + to, From: env.TWILIO_FROM, Body: text }) });
+  }
+  if (!r.ok) throw new HttpError(502, "Could not send the code right now. Try another way or ask the desk.");
+}
 const publicUrl = (env) => String(env.PUBLIC_URL || "https://rx-clinic.rajkumarsurgeon34.workers.dev").replace(/\/+$/, "");
 const xml = (t) => String(t ?? "").replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" }[c]));
 async function voiceKey(env, id) { return b64url(await hmac(secret(env), "voice:" + id)).slice(0, 24); }
@@ -1582,8 +1627,63 @@ async function handle(request, env) {
       return json({ patient: publicPatient(p.id, p), session: await makeSession(env, "patient", p.id, p.ver || 0, 24 * 30) });
     }
 
+    case "/api/patient/otp/send": {
+      // One-time code to the patient's mobile (SMS or WhatsApp) or email, so reports stay private without a password.
+      await rateLimit(env, request, "potp", 8, 15);
+      const login = String(body.login || "").trim();
+      const found = (await patientsForLogin(env, login)).filter((p) => p.active !== false);
+      const channel = ["sms", "whatsapp", "email"].includes(body.channel) ? body.channel : "sms";
+      const ready = { sms: twilioReady(env) || !!env.MSG91_AUTHKEY, whatsapp: !!(env.WHATSAPP_TOKEN && env.WHATSAPP_PHONE_ID), email: !!(env.RESEND_API_KEY && env.EMAIL_FROM) };
+      if (!ready[channel]) throw new HttpError(503, channel === "email" ? "Email codes are not set up at this hospital yet. Use mobile, or ask the desk." : channel === "whatsapp" ? "WhatsApp codes are not set up at this hospital yet." : "SMS codes are not set up at this hospital yet. Try WhatsApp or email.");
+      const key = "otp:" + b64url(await hmac(secret(env), "otp:" + login.toUpperCase().replace(/[\s-]/g, "")));
+      // Same reply whether or not the patient exists, so the form cannot be used to find out who is registered.
+      const generic = { sent: true, to: channel === "email" ? "your registered email" : "your registered mobile" };
+      if (!found.length) return json(generic);
+      const phone = found[0].phone, email = found.find((p) => p.email)?.email || "";
+      if (channel === "email" ? !email : !phone) throw new HttpError(400, channel === "email" ? "No email is registered for this patient. Use mobile, or add an email at the desk." : "No mobile number is registered for this patient.");
+      const code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+      const c = clinicInfo ? await clinicInfo(env).catch(() => ({})) : {};
+      const text = `${code} is your ${c.name || "Rx Clinic"} code to see your reports. It is valid for 10 minutes. Do not share it with anyone.`;
+      await sendCode(env, channel, channel === "email" ? email : phone, text, code, c.name || "Rx Clinic");
+      await putDoc(env, "otp", key, { hash: b64url(await hmac(secret(env), "code:" + code)), exp: Date.now() + 10 * 60000, tries: 0 });
+      return json({ sent: true, to: channel === "email" ? maskEmail(email) : "XXXXXX" + String(phone).slice(-4) });
+    }
+
+    case "/api/patient/otp/verify": {
+      await rateLimit(env, request, "potpv", 30, 15);
+      const login = String(body.login || "").trim();
+      const key = "otp:" + b64url(await hmac(secret(env), "otp:" + login.toUpperCase().replace(/[\s-]/g, "")));
+      const o = await getDoc(env, "otp", key);
+      if (!o || o.exp < Date.now()) throw new HttpError(401, "The code has expired. Ask for a new one.");
+      if (o.tries >= 5) throw new HttpError(429, "Too many wrong codes. Ask for a new one.");
+      if (b64url(await hmac(secret(env), "code:" + String(body.code || "").trim())) !== o.hash) { o.tries++; await putDoc(env, "otp", key, o); throw new HttpError(401, "Wrong code"); }
+      const found = (await patientsForLogin(env, login)).filter((p) => p.active !== false);
+      if (found.length > 1 && !body.pick) return json({ choose: found.map((p) => ({ id: p.id, name: p.name, age: p.age || "", sex: p.sex || "" })) });
+      const p = body.pick ? found.find((x) => x.id === String(body.pick)) : found[0];
+      if (!p) throw new HttpError(404, "Patient not found");
+      await D.prepare("DELETE FROM docs WHERE coll = 'otp' AND id = ?").bind(key).run();
+      await ensureCard(env, p.id, p);
+      return json({ patient: publicPatient(p.id, p), session: await makeSession(env, "patient", p.id, p.ver || 0, 24 * 7) });
+    }
+
+    case "/api/patient/reports": {
+      // Every report of this patient: lab and radiology results, and uploaded report files (PDFs, images, PACS).
+      const s = await requirePatient(env, body.session);
+      await ensureCard(env, s.uid, s.user);
+      const visits = await listDocs(env, "visits", "json_extract(data, '$.patient.id') = ?", [s.uid]);
+      const ids = visits.map((v) => v.id);
+      const orders = [];
+      for (const v of visits) for (const o of await listDocs(env, "orders", "json_extract(data, '$.visitId') = ?", [v.id])) if (o.status === "reported") orders.push({ id: o.id, test: o.test, modality: o.modality || "Lab", date: o.date, result: o.result || "", impression: o.impression || "", at: o.reportedAt || 0 });
+      const ad = await listDocs(env, "admissions", "json_extract(data, '$.patient.id') = ?", [s.uid]);
+      for (const a of ad) for (const o of await listDocs(env, "orders", "json_extract(data, '$.visitId') = ?", ["ip:" + a.id])) if (o.status === "reported") orders.push({ id: o.id, test: o.test, modality: o.modality || "Lab", date: o.date, result: o.result || "", impression: o.impression || "", at: o.reportedAt || 0 });
+      const files = (await D.prepare("SELECT id, json_extract(data, '$.name') AS name, json_extract(data, '$.type') AS type, json_extract(data, '$.at') AS at FROM docs WHERE coll = 'files' AND json_extract(data, '$.patientId') = ?").bind(s.uid).all()).results || [];
+      const dis = ad.filter((a) => a.dischargeSummary && a.dischargeSummary.final).map((a) => ({ no: a.no, admitted: a.admittedAt || 0, discharged: a.dischargedAt || 0, fields: a.dischargeSummary.fields || {} }));
+      return json({ card: s.user.card, orders: orders.sort((a, b) => b.at - a.at), files: files.sort((a, b) => b.at - a.at), discharges: dis, visits: ids.length });
+    }
+
     case "/api/patient/me": {
       const s = await requirePatient(env, body.session);
+      if (!s.user.card) await ensureCard(env, s.uid, s.user);
       const appts = (await D.prepare("SELECT * FROM appointments WHERE patient_id = ? OR (patient_id IS NULL AND phone = ? AND lower(name) = lower(?)) ORDER BY date DESC, time DESC LIMIT 30")
         .bind(s.uid, s.user.phone || "-", s.user.name).all()).results || [];
       const bills = (await listDocs(env, "bills", "json_extract(data, '$.patient.id') = ?", [s.uid])).filter((b) => b.status !== "cancelled")
@@ -1605,6 +1705,7 @@ async function handle(request, env) {
         if (old && old.id !== s.uid) throw new HttpError(409, "This Aadhaar number is already linked to another Patient ID");
         p.aadhaarKey = await aadhaarKey(env, n); p.aadhaarLast4 = n.slice(-4);
       }
+      if ("email" in body) p.email = validEmail(body.email);
       if (!p.phone && !p.aadhaarKey) throw new HttpError(400, "Keep a mobile number or an Aadhaar number");
       await putDoc(env, "patients", s.uid, p);
       return json({ patient: publicPatient(s.uid, p) });
@@ -1657,7 +1758,9 @@ async function handle(request, env) {
         if (old && old.id !== id) throw new HttpError(409, `This Aadhaar number is already registered as ${old.id}`);
         p.aadhaarKey = await aadhaarKey(env, n); p.aadhaarLast4 = n.slice(-4);
       }
+      if ("email" in x) p.email = validEmail(x.email);
       if (x.password) { p.passHash = await hashPassword(validPassword(x.password)); p.ver = (p.ver || 0) + 1; }
+      if (!p.card) p.card = await makeCardId(env, p);
       await putDoc(env, "patients", id, p);
       return json({ patient: publicPatient(id, p) });
     }
@@ -3955,7 +4058,7 @@ function latestVitals(){const v=C.visit;const log=v.vitalsLog||[];return log.len
 function hi(k,x){const n=parseFloat(x);if(isNaN(n))return false;return (k==="temp"&&n>=99.5)||(k==="pulse"&&(n>100||n<55))||(k==="spo2"&&n<94)||(k==="rr"&&(n>22||n<10))||(k==="rbs"&&n>200)}
 function drawChart(){
  const v=C.visit,p=C.patient||v.patient||{},vit=latestVitals();
- const side='<aside class="side"><div class="ban">'+esc(p.name)+'</div><div class="id"><div class="av">'+esc((p.name||"?").trim()[0]||"?")+'</div><div><b>'+esc(p.id||v.patient?.id||"")+'</b><br><small>'+esc([p.age?p.age+"Y":"",p.sex].filter(Boolean).join(" / "))+'</small><br><span class="pill">'+(C.admission?"IP":"OP")+'</span></div></div>'+
+ const side='<aside class="side"><div class="ban">'+esc(p.name)+'</div><div class="id"><div class="av">'+esc((p.name||"?").trim()[0]||"?")+'</div><div><b>'+esc(p.id||v.patient?.id||"")+'</b>'+(p.card?'<br><small style="font-family:ui-monospace,monospace">'+esc(p.card)+'</small>':"")+'<br><small>'+esc([p.age?p.age+"Y":"",p.sex].filter(Boolean).join(" / "))+'</small><br><span class="pill">'+(C.admission?"IP":"OP")+'</span></div></div>'+
  '<dl><dt>Registration</dt><dd>'+tm(p.created)+'</dd><dt>Encounter</dt><dd>'+tm(v.createdAt)+' · Token '+esc(v.token)+'</dd><dt>Primary consultant</dt><dd>'+esc(v.doctor?.name||ME.name||"")+'</dd><dt>Patient type</dt><dd>'+(C.admission?"Inpatient · "+esc(C.admission.no+" "+C.admission.ward+" "+C.admission.bed):"Outpatient")+'</dd><dt>Visit type</dt><dd>'+(C.history.length>1?"Review":"New")+'</dd><dt>Mobile</dt><dd>'+esc(p.phone||v.patient?.phone||"")+'</dd></dl>'+
  '<h4>Vitals <button data-go="monitor" title="Add vitals">+</button></h4><div class="vit">'+[["temp","Body temp","°F"],["pulse","Pulse","/min"],["bp","Blood pressure",""],["rr","Resp. rate","/min"],["spo2","SpO₂","%"],["height","Height","cm"],["weight","Weight","kg"],["bmi","BMI",""]].map(([k,l,u])=>'<span>'+l+'</span><b class="'+(hi(k,vit[k])?"hi":"")+'">'+(vit[k]?esc(vit[k])+(u?" "+u:""):"–")+'</b>').join("")+'</div>'+
  '<h4>Allergy <button data-flag="allergy" title="Edit allergy">+</button></h4><p style="color:'+(C.flags.allergy?"var(--red)":"inherit")+'">'+esc(C.flags.allergy||"–")+'</p>'+
@@ -4726,6 +4829,22 @@ paneAssessment=function(){_paneAssessment();if(!VFILL)return;const j=VFILL;VFILL
  Object.entries(j.fields||{}).forEach(([k,x])=>{const t=$('#pane textarea[name="'+k+'"]');if(t&&x){t.value=t.value.trim()&&!t.value.includes(x)?t.value.trim()+"\\n"+x:x;n++}});
  (j.checks||[]).forEach(c=>{const i=$$('#pane input[data-g]').find(x=>x.value.toLowerCase()===String(c).toLowerCase());if(i){i.checked=true;const d=i.closest("details");d&&d.dispatchEvent(new Event("change"))}});
  const icd=$("#icd");if(icd&&j.diagnosis&&!icd.value)icd.value=j.diagnosis;toast(n+" section(s) filled from dictation. Check, then Save note.")};
+
+// ---------- WhatsApp to patients: prescription, reports ready, discharge summary, health card ----------
+async function clinicName(){return (CLIN&&CLIN.name)||"Rx Clinic"}
+function portalLine(p){return "See your reports and prescriptions securely: "+location.origin+"/me (sign in with "+(p.card?"Health card ID "+p.card:"Patient ID "+(p.id||""))+" and a one-time code)."}
+function waBtn(id,label){const b=document.createElement("button");b.className="btn";b.id=id;b.innerHTML='<span style="color:#25d366">●</span> '+label;return b}
+const _paneMeds2=paneMeds;
+paneMeds=async function(){await _paneMeds2();const acts=$("#pane .acts:last-of-type")||$("#pane .acts");if(!acts||$("#wrx"))return;const b=waBtn("wrx","WhatsApp");acts.insertBefore(b,acts.firstChild);
+ b.onclick=async()=>{const v=C.visit,p=C.patient||v.patient||{},rx=v.rx||{},it=$$("#rb tr").map(tr=>{const o={};$$("[data-k]",tr).forEach(x=>o[x.dataset.k]=x.value.trim());return o}).filter(i=>i.generic);if(!it.length)return toast("Add medicines first");const cn=await clinicName();
+  waSend(p.phone||v.patient?.phone,"*"+cn+"* · Prescription\\n"+p.name+" · "+new Date().toLocaleDateString("en-GB")+"\\n"+(($("#dx")||{}).value?"Diagnosis: "+$("#dx").value+"\\n":"")+"\\n"+it.map((i,n)=>(n+1)+". "+[i.form,i.generic,i.strength].filter(Boolean).join(" ")+" — "+[i.dose,i.frequency,i.timing,i.duration].filter(Boolean).join(", ")+(i.instructions?" ("+i.instructions+")":"")).join("\\n")+(($("#adv")||{}).value?"\\n\\nAdvice:\\n"+$("#adv").value:"")+(($("#rvd")||{}).value?"\\n\\nReview on "+dt($("#rvd").value):"")+"\\n\\n"+portalLine(p))}};
+const _paneResultsWa=paneResults;
+paneResults=function(){_paneResultsWa();const pane=$("#pane");if($("#wrs"))return;const p=C.patient||C.visit.patient||{},done=(C.orders||[]).filter(o=>o.status==="reported");if(!done.length)return;
+ const bar=document.createElement("div");bar.className="acts";bar.style.margin="0 0 10px";const b=waBtn("wrs","Tell patient reports are ready");bar.appendChild(b);pane.insertBefore(bar,pane.firstChild);
+ b.onclick=async()=>{const cn=await clinicName();waSend(p.phone||C.visit.patient?.phone,"*"+cn+"*\\nDear "+p.name+", your reports are ready: "+done.map(o=>o.test).join(", ")+".\\n"+portalLine(p)+"\\nPlease show them to your doctor.")}};
+const _ipDischarge=ipDischarge;
+ipDischarge=function(){_ipDischarge();const a=IPD.admission,acts=$("#pane .acts");if(!acts||$("#wds")||!a.dischargeSummary)return;const b=waBtn("wds","WhatsApp summary");acts.insertBefore(b,acts.firstChild);
+ b.onclick=async()=>{const f=readForm($("#ds")),p=IPD.patient||a.patient||{},cn=await clinicName();waSend(p.phone,"*"+cn+"* · Discharge summary\\n"+p.name+" · "+a.no+"\\n\\nDiagnosis: "+(f["Final diagnosis"]||"")+(f["Procedures done"]?"\\nProcedure: "+f["Procedures done"]:"")+"\\n\\nMedicines:\\n"+(f["Medicines on discharge"]||"")+"\\n\\nAdvice:\\n"+(f["Advice"]||"")+(f["Review"]?"\\n\\nReview: "+f["Review"]:"")+"\\n\\n"+portalLine(p))}};
 
 // ================= menu, notifications, modules =================
 let PLANF=null;
@@ -5518,17 +5637,38 @@ const $=(s)=>document.querySelector(s);const esc=(s)=>String(s??"").replace(/[&<
 let S=(()=>{try{return sessionStorage.getItem("rx_psession")||localStorage.getItem("rx_psession")}catch{return null}})();
 const tm=(ms)=>new Date(ms).toLocaleString("en-IN",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"});const inr=(x)=>"₹"+Math.round(x||0).toLocaleString("en-IN");
 async function api(p,b={}){const r=await fetch(p,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({session:S,...b})});const j=await r.json();if(r.status===401&&S){try{localStorage.removeItem("rx_psession");sessionStorage.removeItem("rx_psession")}catch{};S=null;login();throw new Error("Please sign in")}if(!r.ok)throw new Error(j.error||"Error");return j}
-function login(){$("#app").innerHTML='<div class="logo"><span class="rx">℞</span>Rx Clinic</div><div class="card"><h2 style="margin-top:0">My Patient ID</h2><p class="m">Sign in with your Patient ID, mobile or Aadhaar and your password.</p><input id="l" placeholder="Patient ID, mobile or Aadhaar"><br><br><input id="p" type="password" placeholder="Password"><p class="err" id="e"></p><button id="go">Sign in</button><p class="m">New here? Register in the Rx Clinic app, or ask the reception desk.</p></div>';
- $("#go").onclick=async()=>{try{const r=await fetch("/api/patient/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({login:$("#l").value,password:$("#p").value})});const j=await r.json();if(!r.ok)throw new Error(j.error);S=j.session;try{localStorage.setItem("rx_psession",S)}catch{};show("visits")}catch(err){$("#e").textContent=err.message}}}
+function login(mode){mode=mode||"otp";$("#app").innerHTML='<div class="logo"><span class="rx">℞</span>Rx Clinic</div><div class="card"><h2 style="margin-top:0">My reports and prescriptions</h2><div class="tabs" style="margin-bottom:10px"><button data-m="otp" class="'+(mode==="otp"?"on":"")+'">One-time code</button><button data-m="pw" class="'+(mode==="pw"?"on":"")+'">Password</button></div>'+
+ (mode==="otp"?'<p class="m">Enter your Health card ID (RXH-…), Patient ID or mobile number. We send a code to your registered mobile or email, so only you can see your reports.</p><input id="l" placeholder="Health card ID, Patient ID, mobile or email" autocomplete="username"><p class="m" style="margin:10px 0 6px">Send the code by</p><div class="tabs" id="ch"><button data-c="sms" class="on">SMS</button><button data-c="whatsapp">WhatsApp</button><button data-c="email">Email</button></div><div id="cbox" style="display:none;margin-top:12px"><p class="m" id="sentto"></p><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code" style="font:600 22px ui-monospace,monospace;letter-spacing:6px;text-align:center"></div><div id="pick"></div><p class="err" id="e"></p><button id="go">Send code</button>'
+ :'<p class="m">Sign in with your Health card ID, Patient ID, mobile or Aadhaar and your password.</p><input id="l" placeholder="Health card ID, Patient ID, mobile or Aadhaar"><br><br><input id="p" type="password" placeholder="Password"><p class="err" id="e"></p><button id="go">Sign in</button>')+'<p class="m">New here? Register in the Rx Clinic app, or ask the reception desk.</p></div>';
+ document.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>login(b.dataset.m));
+ const done=(j)=>{S=j.session;try{localStorage.setItem("rx_psession",S)}catch{};D=null;show("reports")};
+ const post=async(u,b)=>{const r=await fetch(u,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(b)});const j=await r.json();if(!r.ok)throw new Error(j.error);return j};
+ if(mode==="pw"){$("#go").onclick=async()=>{try{done(await post("/api/patient/login",{login:$("#l").value,password:$("#p").value}))}catch(err){$("#e").textContent=err.message}};return}
+ let ch="sms",sent=false;document.querySelectorAll("[data-c]").forEach(b=>b.onclick=()=>{ch=b.dataset.c;document.querySelectorAll("[data-c]").forEach(x=>x.classList.toggle("on",x===b));if(sent){sent=false;$("#cbox").style.display="none";$("#go").textContent="Send code"}});
+ $("#go").onclick=async()=>{$("#e").textContent="";const l=$("#l").value.trim();if(!l){$("#e").textContent="Enter your ID or mobile number";return}$("#go").disabled=true;
+  try{if(!sent){const j=await post("/api/patient/otp/send",{login:l,channel:ch});sent=true;$("#cbox").style.display="block";$("#sentto").textContent="Code sent to "+j.to+". It is valid for 10 minutes.";$("#go").textContent="Verify and open";$("#code").focus()}
+   else{const j=await post("/api/patient/otp/verify",{login:l,code:$("#code").value,pick:window.__pick||""});
+    if(j.choose){$("#pick").innerHTML='<p class="m">This mobile is used by more than one patient. Choose who:</p>'+j.choose.map(c=>'<button class="pk" data-id="'+esc(c.id)+'" style="display:block;width:100%;margin:6px 0;background:var(--soft);color:var(--fg);text-align:left">'+esc(c.name)+' · '+esc([c.age?c.age+" y":"",c.sex].filter(Boolean).join(" "))+'</button>').join("");document.querySelectorAll(".pk").forEach(b=>b.onclick=()=>{window.__pick=b.dataset.id;$("#go").click()})}
+    else done(j)}}catch(err){$("#e").textContent=err.message}$("#go").disabled=false}}
 let D=null;
 async function show(tab){try{D=D||await api("/api/patient/me")}catch(e){return}const p=D.patient;
- $("#app").innerHTML='<div class="id"><small>PATIENT ID</small><b>'+esc(p.id)+'</b>'+esc(p.name)+' · '+esc([p.age?p.age+" y":"",p.sex].filter(Boolean).join(" · "))+'</div><div class="tabs">'+[["visits","Visits & prescriptions"],["bills","Bills"],["chat","Messages"]].map(([k,l])=>'<button data-t="'+k+'" class="'+(tab===k?"on":"")+'">'+l+'</button>').join("")+'<button id="so" style="background:none;color:var(--muted)">Sign out</button></div><div id="pane"></div>';
+ $("#app").innerHTML='<div class="id"><small>HEALTH CARD ID</small><b>'+esc(p.card||p.id)+'</b>'+esc(p.name)+' · '+esc([p.age?p.age+" y":"",p.sex].filter(Boolean).join(" · "))+'<div style="opacity:.8;font-size:12px;margin-top:4px">Patient ID '+esc(p.id)+'</div></div><div class="tabs">'+[["reports","Reports"],["visits","Visits & prescriptions"],["bills","Bills"],["chat","Messages"],["me","My details"]].map(([k,l])=>'<button data-t="'+k+'" class="'+(tab===k?"on":"")+'">'+l+'</button>').join("")+'<button id="so" style="background:none;color:var(--muted)">Sign out</button></div><div id="pane"></div>';
  document.querySelectorAll("[data-t]").forEach(b=>b.onclick=()=>show(b.dataset.t));$("#so").onclick=()=>{try{localStorage.removeItem("rx_psession");sessionStorage.removeItem("rx_psession")}catch{};S=null;D=null;login()};
  const pane=$("#pane");
- if(tab==="visits")pane.innerHTML=(D.visits.map(v=>'<div class="card"><b>'+esc(v.date)+'</b> · '+esc(v.doctor||"")+'<div>'+esc(v.diagnosis||v.complaint||"")+'</div>'+((v.rx&&v.rx.items)||[]).map(i=>'<div class="m">• '+esc([i.form,i.generic,i.strength,i.dose,i.frequency,i.timing,i.duration].filter(Boolean).join(" "))+'</div>').join("")+(v.reports||[]).filter(r=>r.status==="reported").map(r=>'<div class="m"><b>'+esc(r.test)+':</b> '+esc(r.impression||r.result)+'</div>').join("")+'</div>').join("")||'<div class="card m">No visits yet.</div>');
+ if(tab==="reports"){pane.innerHTML='<div class="card m">Loading your reports…</div>';let R;try{R=await api("/api/patient/reports")}catch(e){pane.innerHTML='<div class="card err">'+esc(e.message)+'</div>';return}
+  const fl=(x)=>/critical|high|low|positive|abnormal/i.test(x||"");
+  pane.innerHTML=(R.discharges.length?'<h3 style="margin:4px 0">Discharge summaries</h3>'+R.discharges.map((d,i)=>'<div class="card"><b>'+esc(d.no)+'</b> · '+(d.discharged?tm(d.discharged):"")+'<div>'+esc(d.fields["Final diagnosis"]||"")+'</div><button class="ds" data-i="'+i+'" style="margin-top:8px;padding:8px 12px">View</button></div>').join(""):"")+
+  '<h3 style="margin:4px 0">Test results</h3>'+(R.orders.map(o=>'<div class="card"><b>'+esc(o.test)+'</b> <span class="m">· '+esc(o.modality)+' · '+esc(o.date||"")+'</span><div style="white-space:pre-wrap;margin-top:6px">'+esc(o.result)+'</div>'+(o.impression?'<div style="margin-top:6px"><b>Impression:</b> '+esc(o.impression)+'</div>':"")+'</div>').join("")||'<div class="card m">No test results yet.</div>')+
+  '<h3 style="margin:4px 0">Report files</h3>'+(R.files.map(f=>'<div class="card" style="display:flex;gap:10px;align-items:center"><span style="font-size:22px">'+(/pdf/.test(f.type||"")?"📄":/dicom/.test(f.type||"")?"🩻":"🖼️")+'</span><div style="flex:1"><b>'+esc(f.name||"Report")+'</b><div class="m">'+(f.at?tm(f.at):"")+'</div></div><button class="of" data-id="'+esc(f.id)+'" style="padding:8px 12px">Open</button></div>').join("")||'<div class="card m">No report files yet.</div>')+
+  '<p class="m">Please discuss your results with your doctor. Do not change medicines on your own.</p>';
+  document.querySelectorAll(".of").forEach(b=>b.onclick=async()=>{b.disabled=true;b.textContent="Opening…";try{const f=await api("/api/files/get",{id:b.dataset.id});const bin=atob(String(f.data).replace(/^data:[^,]*,/,""));const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);const url=URL.createObjectURL(new Blob([u],{type:f.type||"application/octet-stream"}));const a=document.createElement("a");a.href=url;a.target="_blank";a.download=f.name||"report";document.body.appendChild(a);a.click();a.remove()}catch(e){alert(e.message)}b.disabled=false;b.textContent="Open"});
+  document.querySelectorAll(".ds").forEach(b=>b.onclick=()=>{const d=R.discharges[+b.dataset.i];const w=window.open("","_blank");if(!w)return alert("Allow pop-ups to view");w.document.write('<html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Discharge summary</title><style>body{font:15px system-ui;padding:16px;max-width:760px;margin:auto}h4{margin:14px 0 4px;color:#0f5f6b}p{white-space:pre-wrap;margin:0}</style></head><body><h2>Discharge summary · '+esc(d.no)+'</h2>'+Object.entries(d.fields).filter(([,x])=>x).map(([k,x])=>'<h4>'+esc(k)+'</h4><p>'+esc(x)+'</p>').join("")+'</body></html>');w.document.close()})}
+ else if(tab==="me"){pane.innerHTML='<div class="card"><h3 style="margin-top:0">My details</h3><p class="m">Health card ID <b>'+esc(p.card||"")+'</b> · Patient ID <b>'+esc(p.id)+'</b></p><p>Mobile: '+esc(p.phone?"XXXXXX"+p.phone.slice(-4):"–")+'<br>Aadhaar: '+esc(p.aadhaar||"–")+'</p><label class="m">Email for one-time codes</label><input id="em" type="email" value="'+esc(p.email||"")+'" placeholder="you@example.com"><p class="err" id="ee"></p><button id="es">Save email</button></div>';
+  $("#es").onclick=async()=>{try{await api("/api/patient/update",{email:$("#em").value});D=null;$("#ee").style.color="var(--teal)";$("#ee").textContent="Saved"}catch(e){$("#ee").style.color="";$("#ee").textContent=e.message}}}
+ else if(tab==="visits")pane.innerHTML=(D.visits.map(v=>'<div class="card"><b>'+esc(v.date)+'</b> · '+esc(v.doctor||"")+'<div>'+esc(v.diagnosis||v.complaint||"")+'</div>'+((v.rx&&v.rx.items)||[]).map(i=>'<div class="m">• '+esc([i.form,i.generic,i.strength,i.dose,i.frequency,i.timing,i.duration].filter(Boolean).join(" "))+'</div>').join("")+(v.reports||[]).filter(r=>r.status==="reported").map(r=>'<div class="m"><b>'+esc(r.test)+':</b> '+esc(r.impression||r.result)+'</div>').join("")+'</div>').join("")||'<div class="card m">No visits yet.</div>');
  else if(tab==="bills")pane.innerHTML=(D.bills.map(b=>'<div class="card"><b>'+esc(b.deptName)+' · '+esc(b.no)+'</b> · '+esc(b.date)+'<div>'+inr(b.total)+(b.balance>0?' · <span class="err">due '+inr(b.balance)+'</span>':' · paid')+'</div></div>').join("")||'<div class="card m">No bills.</div>');
  else{const r=await api("/api/chat/get");pane.innerHTML='<div class="card"><div id="ml" style="max-height:55vh;overflow:auto;display:flex;flex-direction:column">'+(r.messages.map(m=>'<div class="msg" style="align-self:'+(m.from==="patient"?"flex-end":"flex-start")+';background:'+(m.from==="patient"?"var(--soft)":"var(--band)")+'">'+esc(m.text)+'<div class="m">'+(m.from==="patient"?"You":esc(m.by))+' · '+tm(m.at)+'</div></div>').join("")||'<p class="m">Send a message to the clinic. The staff will reply here.</p>')+'</div><br><textarea id="t" rows="2" placeholder="Write a message"></textarea><br><br><button id="s">Send</button></div>';
   const ml=$("#ml");ml.scrollTop=ml.scrollHeight;$("#s").onclick=async()=>{const t=$("#t").value.trim();if(!t)return;try{await api("/api/chat/send",{text:t});show("chat")}catch(e){alert(e.message)}}}}
-if(S)show(location.hash==="#chat"?"chat":"visits");else login();
+if(S)show(location.hash==="#chat"?"chat":"reports");else login();
 </script>${publicBot({ mode: "patient", title: "SRK Bot · your clinic helper", button: "Ask", hello: "Hello! Ask me about your medicines, reports, review date, clinic timings or booking. You can write in English, தமிழ், हिन्दी, తెలుగు, ಕನ್ನಡ or മലയാളം.", chips: ["How do I take my medicines?", "What do my reports mean?", "When is my review?", "Clinic timings"], placeholder: "Type your question", note: "SRK Bot helps explain; it does not replace your doctor. Emergency? Call 108." })}</body></html>`;
 }
