@@ -22,7 +22,7 @@ const STATUSES = ["booked", "arrived", "in-call", "completed", "cancelled", "no-
 const ID_RE = /^[a-z0-9-]{3,64}$/;
 const ROOM_RE = /^rx-[a-z0-9]{16}$/;
 
-import { drugLookup, drugInfo, allergyCheck } from "./drugs.js";
+import { drugLookup, drugInfo, allergyCheck, DRUG_CORE, coreFor, corePublic, fdaLabelText } from "./drugs.js";
 
 // ---------- small helpers ----------
 
@@ -3506,6 +3506,48 @@ async function handle(request, env) {
       return json({ read, text: reportLines(read) });
     }
 
+    // ----- drug formulary: every medicine in the pharmacy plus the Rx Clinic reference, with a full monograph -----
+    case "/api/drugs/list": {
+      await requireUser(env, body.session, ["doctor", "pharmacy", "staff"]);
+      const stock = await listDocs(env, "stock");
+      const items = [], seen = new Set();
+      for (const d of stock) {
+        const key = String(d.generic || "").toLowerCase().trim();
+        if (!key) continue;
+        const c = coreFor(d.generic);
+        items.push({ generic: d.generic, strength: d.strength || "", form: d.form || "", stock: d.stock || 0, price: d.price || d.mrp || 0, core: c ? c.id : "", inPharmacy: true });
+        if (c) seen.add(c.id);
+      }
+      for (const c of DRUG_CORE) if (!seen.has(c.id)) items.push({ generic: c.name, strength: "", form: "", stock: 0, core: c.id, inPharmacy: false });
+      items.sort((a, b) => String(a.generic).localeCompare(String(b.generic)));
+      return json({ items, core: DRUG_CORE.map(corePublic) });
+    }
+
+    case "/api/drugs/monograph": {
+      // Full monograph: the Rx Clinic reference for doses and toxic doses, plus an AI summary of the US FDA label
+      // (indications, maximum dose, interactions, contraindications, side effects, overdose). Cached for 60 days.
+      const me = await requireUser(env, body.session, ["doctor", "pharmacy", "staff"]);
+      const generic = clean(body.generic, 120);
+      if (!generic) throw new HttpError(400, "Choose a medicine");
+      const core = corePublic(coreFor(generic));
+      const key = "mono:" + generic.toLowerCase().replace(/[^a-z0-9+]+/g, " ").trim();
+      const old = await getDoc(env, "drugmono", key);
+      if (old && !body.refresh && old.at > Date.now() - 60 * 864e5) return json({ core, mono: old.mono, label: old.label, at: old.at, cached: true });
+      await rateLimit(env, request, "drugmono", 60, 60);
+      const ings = generic.split(/\s*(?:\+|\/|,| and | with )\s*/i).map((x) => x.trim()).filter((x) => x.length > 2).slice(0, 3);
+      const labels = (await Promise.all(ings.map((i) => fdaLabelText(env, i).catch(() => null)))).filter(Boolean);
+      const labelText = labels.map((l) => "INGREDIENT " + l.ingredient + ":\n" + Object.entries(l.sections).map(([k, t]) => k.toUpperCase() + ": " + t).join("\n")).join("\n\n").slice(0, 16000);
+      const r = await chatOpenAI(env, [
+        { role: "system", content: "You are a clinical pharmacologist writing a drug monograph for doctors and pharmacists in an Indian hospital. Be accurate and concise. Use Indian generic names and common Indian strengths. Use the US FDA label text given as the main source; where it is silent, use standard references (BNF, IAP, WHO) and say 'check' when unsure. Never invent a number you are unsure of: write 'not established' instead." },
+        { role: "user", content: "Medicine: " + generic + (core ? "\nRx Clinic reference (keep consistent with this): " + JSON.stringify(core).slice(0, 2500) : "") + (labelText ? "\n\nUS FDA label:\n" + labelText : "\n\n(No FDA label found: likely an Indian-only medicine.)") +
+          "\n\nReply ONLY JSON: {\"class\":\"\",\"uses\":[\"\"],\"adultDose\":[\"indication: dose, route, frequency\"],\"maxDose\":\"maximum single and daily adult dose\",\"paediatric\":\"mg/kg dose, frequency, maximum, age limits\",\"renal\":\"dose change by eGFR/CrCl\",\"hepatic\":\"\",\"contraindications\":[\"\"],\"interactions\":[{\"with\":\"drug or group\",\"effect\":\"\",\"action\":\"\",\"severity\":\"Major|Moderate|Minor\"}],\"sideEffects\":{\"common\":[\"\"],\"serious\":[\"\"]},\"overdose\":{\"toxicDose\":\"dose at which toxicity starts and the dose reported as potentially fatal, per kg where known\",\"features\":\"\",\"management\":\"\",\"antidote\":\"\"},\"pregnancy\":\"\",\"lactation\":\"\",\"monitoring\":[\"\"],\"ivAdministration\":\"dilution, concentration in mg/ml, rate, compatible fluids (if injectable)\",\"counselling\":[\"plain advice for the patient\"]}" },
+      ], true);
+      const mono = sanitize(r.json || {});
+      const label = labels.map((l) => ({ ingredient: l.ingredient, updated: l.updated }));
+      await putDoc(env, "drugmono", key, { mono, label, at: Date.now(), by: me.user.name || me.role });
+      return json({ core, mono, label, at: Date.now() });
+    }
+
     // ----- drug reference (RxNorm, RxClass, openFDA; see server/drugs.js) -----
     case "/api/drug/lookup": {
       await requireStaff(env, body.session, ["doctor", "pharmacy"]);
@@ -5112,13 +5154,106 @@ async function paneTimeline(){const v=C.visit,p=C.patient||v.patient||{},pid=p.i
    return yh+'<div class="tle" data-go="'+esc(e.go||"")+'" style="position:relative;margin:0 0 8px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--card);'+(e.go?"cursor:pointer":"")+'"><span style="position:absolute;left:-23px;top:10px;width:16px;height:16px;border-radius:50%;background:'+c+';display:grid;place-items:center;font-size:9px;color:#fff">'+(e.kind==="rx"?"℞":"")+'</span><div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><b>'+esc(e.title)+'</b><small style="color:'+c+';font-weight:600">'+i+' '+l+'</small><small style="margin-left:auto;color:var(--muted)">'+new Date(e.t).toLocaleDateString("en-GB",{day:"2-digit",month:"short",year:"numeric"})+'</small></div>'+(e.text?'<div style="font-size:13px;margin-top:3px;white-space:pre-wrap;'+(e.flag?"color:var(--red)":"")+'">'+esc(e.text)+'</div>':"")+'</div>'}).join("")+(L.length?"":'<div class="empty">Nothing here yet.</div>')+'</div>';
   $$(".sub button",pane).forEach(b=>b.onclick=()=>{F=b.dataset.k;draw()});$$(".tle[data-go]",pane).forEach(x=>x.dataset.go&&(x.onclick=()=>{location.hash=x.dataset.go}))};draw()}
 
+// ---------- drug formulary and calculators: pharmacy drug list, monographs, child doses, IV fluids and IV infusions ----------
+let DRG=null,DTB="list",DQ="",DF="all";
+const r1=(x,d)=>{if(!isFinite(x))return "–";const p=Math.pow(10,d==null?(x<1?2:x<10?1:0):d);return String(Math.round(x*p)/p)};
+async function pageDrugs(){if(!DRG){try{DRG=await api("/api/drugs/list")}catch(e){$("#app").innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}}
+ $("#app").innerHTML=shell("Drugs",[["list","Drug list"],["paed","Child dose"],["fluids","IV fluids"],["inf","IV drug infusion"]],DTB);bindTabs(t=>{DTB=t;pageDrugs()});const mb=$("#mb");
+ const CORE={};DRG.core.forEach(c=>CORE[c.id]=c);
+ if(DTB==="list"){mb.innerHTML='<div class="bar2"><input id="dq" class="chip" placeholder="Search a medicine" style="min-width:240px" value="'+esc(DQ)+'">'+[["all","All"],["ph","In pharmacy"],["ref","Reference only"]].map(([k,l])=>'<button class="chip'+(DF===k?" on":"")+'" data-f="'+k+'">'+l+'</button>').join("")+'<div class="sp"></div><small style="color:var(--muted)">Tap a medicine for dose, maximum, interactions, contraindications, side effects and overdose</small></div><div class="tbl-wrap" id="dl"></div>';
+  const draw=()=>{const q=DQ.toLowerCase(),L=DRG.items.filter(d=>(DF==="all"||(DF==="ph"?d.inPharmacy:!d.inPharmacy))&&(!q||(d.generic+" "+d.form+" "+d.strength).toLowerCase().includes(q)));
+   $("#dl").innerHTML='<table><thead><tr><th>Medicine</th><th>Form / strength</th><th>Stock</th><th>Adult dose</th><th>Adult maximum</th><th>Child</th></tr></thead><tbody>'+(L.map((d,i)=>{const c=CORE[d.core];return '<tr class="r" data-i="'+DRG.items.indexOf(d)+'"><td><b>'+esc(d.generic)+'</b>'+(c?'<br><small style="color:var(--muted)">'+esc(c.cls)+'</small>':"")+'</td><td>'+esc([d.form,d.strength].filter(Boolean).join(" ")||"–")+'</td><td>'+(d.inPharmacy?'<span class="pill '+(d.stock>0?"grn":"red")+'">'+d.stock+'</span>':'<span class="pill gry">not stocked</span>')+'</td><td><small>'+esc(c?c.adult:"Tap for monograph")+'</small></td><td><small>'+esc(c?c.adultMax:"")+'</small></td><td><small>'+esc(c&&c.paed?(c.paed.fixed||c.paed.mgkg.join("–")+" mg/kg/"+(c.paed.per==="day"?"day":"dose")):"")+'</small></td></tr>'}).join("")||'<tr><td colspan="6"><div class="empty">No medicine found.</div></td></tr>')+'</tbody></table>';
+   $$("#dl tr.r").forEach(tr=>tr.onclick=()=>drugMono(DRG.items[+tr.dataset.i]))};
+  draw();$("#dq").oninput=e=>{DQ=e.target.value;draw()};$$("[data-f]",mb).forEach(b=>b.onclick=()=>{DF=b.dataset.f;pageDrugs()});return}
+ if(DTB==="paed")return paedCalc(mb,DRG.core.filter(c=>c.paed));
+ if(DTB==="fluids")return fluidCalc(mb);
+ if(DTB==="inf")return infCalc(mb)}
+async function drugMono(d,refresh){const m=document.createElement("div");m.className="modal";m.innerHTML='<div style="max-width:860px;width:96vw;max-height:90vh;overflow:auto"><div style="display:flex;gap:10px;align-items:center"><h2 style="margin:0;flex:1">'+esc(d.generic)+'</h2><button class="btn" id="mx">Close</button></div><div id="mm"><div class="empty">Loading the monograph… (first time takes about 15 seconds)</div></div></div>';document.body.appendChild(m);
+ m.onclick=e=>{if(e.target===m)m.remove()};$("#mx",m).onclick=()=>m.remove();
+ let r;try{r=await api("/api/drugs/monograph",{generic:d.generic,refresh:!!refresh})}catch(e){$("#mm",m).innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}
+ const c=r.core,o=r.mono||{},li=a=>(a||[]).filter(Boolean).map(x=>'<li>'+esc(x)+'</li>').join(""),sec=(t,h,col)=>h?'<div class="note" style="margin:8px 0;'+(col?"border-left:4px solid "+col:"")+'"><h5>'+t+'</h5>'+h+'</div>':"";
+ const ov=o.overdose||{},se=o.sideEffects||{};
+ $("#mm",m).innerHTML=(d.inPharmacy?'<p style="margin:6px 0">'+esc([d.form,d.strength].filter(Boolean).join(" "))+' · stock <b>'+d.stock+'</b></p>':'<p style="margin:6px 0;color:var(--muted)">Not stocked in the pharmacy</p>')+
+  (c?'<div class="note" style="border-left:4px solid var(--green);background:var(--soft)"><h5>Rx Clinic reference · '+esc(c.cls)+'</h5><p><b>Adult dose:</b> '+esc(c.adult)+'<br><b>Maximum:</b> '+esc(c.adultMax)+'</p>'+(c.paed?'<p><b>Child:</b> '+esc(c.paed.fixed||(c.paed.mgkg[0]===c.paed.mgkg[1]?c.paed.mgkg[0]:c.paed.mgkg.join("–"))+" mg/kg/"+(c.paed.per==="day"?"day":"dose")+", "+(c.paed.freq||""))+(c.paed.maxDose?" · max "+c.paed.maxDose+" mg per dose":"")+(c.paed.maxDayKg?" · max "+c.paed.maxDayKg+" mg/kg/day":"")+(c.paed.note?" · "+esc(c.paed.note):"")+'</p>':"")+
+  (c.preps?'<p><b>Preparations:</b> '+c.preps.map(p=>esc(p[0])).join(" · ")+'</p>':"")+'<p><b>Contraindications:</b> '+esc(c.contra||"")+'<br><b>Side effects:</b> '+esc(c.side||"")+'<br><b>Interactions:</b> '+esc(c.inter||"")+'</p><p style="color:var(--red)"><b>Toxic dose:</b> '+esc(c.toxic||"")+'<br><b>Antidote / treatment:</b> '+esc(c.antidote||"")+'</p>'+(c.paed&&!c.paed.fixed?'<button class="btn" id="mpc">Calculate child dose</button>':"")+'</div>':"")+
+  '<h3 style="margin:14px 0 4px">Full monograph <small style="color:var(--muted);font-weight:400">AI summary of the '+(r.label&&r.label.length?"US FDA label":"standard references (no FDA label: Indian product)")+' · check before use</small></h3>'+
+  sec("Uses",o.uses&&o.uses.length?'<ul>'+li(o.uses)+'</ul>':"")+sec("Adult dose",'<ul>'+li(o.adultDose)+'</ul>'+(o.maxDose?'<p><b>Maximum:</b> '+esc(o.maxDose)+'</p>':""))+sec("Children",o.paediatric?'<p>'+esc(o.paediatric)+'</p>':"")+
+  sec("Kidney and liver",(o.renal||o.hepatic)?'<p><b>Kidney:</b> '+esc(o.renal||"–")+'<br><b>Liver:</b> '+esc(o.hepatic||"–")+'</p>':"")+
+  sec("Contraindications",(o.contraindications||[]).length?'<ul>'+li(o.contraindications)+'</ul>':"","var(--red)")+
+  sec("Drug interactions",(o.interactions||[]).length?'<table><thead><tr><th>With</th><th>Effect</th><th>What to do</th></tr></thead><tbody>'+o.interactions.map(x=>'<tr><td><b style="color:'+(x.severity==="Major"?"var(--red)":x.severity==="Moderate"?"var(--amber)":"inherit")+'">'+esc(x.with||"")+'</b><br><small>'+esc(x.severity||"")+'</small></td><td>'+esc(x.effect||"")+'</td><td>'+esc(x.action||"")+'</td></tr>').join("")+'</tbody></table>':"")+
+  sec("Side effects",(se.common||se.serious)?'<p><b>Common:</b> '+esc((se.common||[]).join(", "))+'</p><p style="color:var(--red)"><b>Serious:</b> '+esc((se.serious||[]).join(", "))+'</p>':"")+
+  sec("Overdose and toxic dose",(ov.toxicDose||ov.features)?'<p><b>Toxic dose:</b> '+esc(ov.toxicDose||"–")+'</p><p><b>Features:</b> '+esc(ov.features||"–")+'</p><p><b>Management:</b> '+esc(ov.management||"–")+'</p><p><b>Antidote:</b> '+esc(ov.antidote||"–")+'</p><p class="m" style="font-size:12px">Poison information: AIIMS National Poisons Information Centre 1800-116-117.</p>':"","var(--red)")+
+  sec("Pregnancy and breastfeeding",(o.pregnancy||o.lactation)?'<p><b>Pregnancy:</b> '+esc(o.pregnancy||"–")+'<br><b>Breastfeeding:</b> '+esc(o.lactation||"–")+'</p>':"")+
+  sec("IV administration",o.ivAdministration?'<p>'+esc(o.ivAdministration)+'</p>':"")+sec("Monitoring",(o.monitoring||[]).length?'<ul>'+li(o.monitoring)+'</ul>':"")+sec("Tell the patient",(o.counselling||[]).length?'<ul>'+li(o.counselling)+'</ul>':"")+
+  '<p class="m" style="font-size:12px">'+(r.cached?"Saved "+tm(r.at)+" · ":"")+'Doses differ by indication, age, weight, kidney and liver function. Check the product leaflet. <a href="#" id="mrf">Refresh</a></p>';
+ $("#mrf",m).onclick=e=>{e.preventDefault();m.remove();drugMono(d,true)};$("#mpc",m)&&($("#mpc",m).onclick=()=>{m.remove();DTB="paed";window.__pc=c.id;location.hash="drugs";pageDrugs()})}
+function paedCalc(mb,list){const pick=window.__pc||"paracetamol";window.__pc=null;
+ mb.innerHTML='<div class="grid2" style="grid-template-columns:minmax(0,1fr) minmax(0,1.2fr)"><div class="panel"><h3>Child dose by weight</h3><div class="pb" id="pc"><label class="f">Medicine<select name="drug">'+list.map(c=>'<option value="'+c.id+'"'+(c.id===pick?" selected":"")+'>'+esc(c.name)+'</option>').join("")+'<option value="custom">Other (enter mg/kg yourself)</option></select></label><div class="fr">'+fld("wt","Weight (kg)",{v:""})+fld("age","Age (years, optional)")+'</div><div id="pcx"></div></div></div><div class="panel"><h3>Result</h3><div class="pb" id="pr"><div class="empty">Enter the weight.</div></div></div></div>';
+ const C2={};list.forEach(c=>C2[c.id]=c);
+ const opts=()=>{const id=$('#pc [name=drug]').value,c=C2[id];
+  if(id==="custom"){$("#pcx").innerHTML='<div class="fr">'+fld("mgkg","mg/kg per dose")+fld("perDay","Doses a day",{v:"3"})+'</div><div class="fr">'+fld("maxDose","Max mg per dose (optional)")+fld("conc","Strength: mg per ml")+'</div><div class="fr">'+fld("dpm","Dropper: drops per ml",{v:"20"})+'</div>'}
+  else if(c.paed.fixed){$("#pcx").innerHTML='<p class="m">'+esc(c.paed.fixed)+'</p>'}
+  else{const lo=c.paed.mgkg[0],hi=c.paed.mgkg[1],typ=({paracetamol:15,ibuprofen:10,amoxicillin:45,coamox:45})[id]||lo;
+   $("#pcx").innerHTML='<div class="fr">'+fld("mgkg","mg/kg per "+(c.paed.per==="day"?"day":"dose")+" ("+(lo===hi?lo:lo+"–"+hi)+")",{v:String(typ)})+(c.paed.per==="day"?fld("perDay","Divide into doses a day",{v:String(c.paed.perDay||2)}):"")+'</div><label class="f">Preparation<select name="prep">'+(c.preps||[]).map((p,i)=>'<option value="'+i+'">'+esc(p[0])+'</option>').join("")+'<option value="x">Other strength…</option></select></label><div class="fr" id="pox"></div><div class="fr">'+fld("dpm","Dropper: drops per ml",{v:"20"})+'</div>'}
+  $$("#pc input,#pc select").forEach(x=>x.oninput=x.onchange=calc);calc()};
+ const calc=()=>{const f=readForm($("#pc")),w=parseFloat(f.wt),id=f.drug,c=C2[id],out=$("#pr");if(!(w>0)){out.innerHTML='<div class="empty">Enter the weight.</div>';return}
+  if(c&&c.paed.fixed){out.innerHTML='<div class="note"><h5>'+esc(c.name)+'</h5><p style="font-size:16px">'+esc(c.paed.fixed)+'</p></div>';return}
+  const pox=$("#pox");if(pox){if(f.prep==="x"&&!$('#pox [name=conc]'))pox.innerHTML=fld("conc","Strength: mg per ml")+fld("isdrop","Is it drops?",{opts:["no","yes"]});else if(f.prep!=="x")pox.innerHTML="";$$("#pox input,#pox select").forEach(x=>x.oninput=x.onchange=calc)}
+  const g=readForm($("#pc"));
+  let mgkg=parseFloat(g.mgkg),per=c?c.paed.per:"dose",perDay=parseInt(g.perDay)||(c?c.paed.perDay:3)||1,maxDose=c?c.paed.maxDose:parseFloat(g.maxDose),maxDayKg=c?c.paed.maxDayKg:0;
+  let doseMg=per==="day"?mgkg*w/perDay:mgkg*w,dayMg=per==="day"?mgkg*w:mgkg*w*perDay;const warn=[];
+  if(c&&(mgkg<c.paed.mgkg[0]||mgkg>c.paed.mgkg[1]))warn.push("The mg/kg you entered is outside the usual "+c.paed.mgkg.join("–")+" mg/kg/"+(per==="day"?"day":"dose")+".");
+  if(maxDose&&doseMg>maxDose){warn.push("Capped at the maximum of "+maxDose+" mg per dose (adult dose reached).");doseMg=maxDose;dayMg=Math.min(dayMg,maxDose*perDay)}
+  if(maxDayKg&&dayMg>maxDayKg*w)warn.push("Over the daily maximum of "+maxDayKg+" mg/kg/day ("+r1(maxDayKg*w)+" mg). Reduce the dose or the number of doses.");
+  let conc,isDrop=false,prepName="";if(c&&g.prep!=="x"&&c.preps&&c.preps[+g.prep]){const p=c.preps[+g.prep];conc=p[1];isDrop=!!p[2];prepName=p[0]}else{conc=parseFloat(g.conc);isDrop=g.isdrop==="yes";prepName=conc?conc+" mg/ml":""}
+  const ml=conc?doseMg/conc:NaN,dpm=parseFloat(g.dpm)||20,drops=ml*dpm;
+  out.innerHTML='<div style="font-size:13px;color:var(--muted)">'+esc(c?c.name:"Custom")+' · '+w+' kg'+(g.age?" · "+esc(g.age)+" y":"")+'</div>'+
+  '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:8px 0">'+
+  [["Each dose",r1(doseMg)+" mg"],["Doses a day",perDay+(c&&c.paed.freq?" ("+c.paed.freq+")":"")],["Total a day",r1(dayMg)+" mg"]].concat(conc?[[isDrop?"Drops each dose":"Volume each dose",isDrop?Math.round(drops)+" drops ("+r1(ml,2)+" ml)":r1(ml,1)+" ml"]]:[]).map(([k,v])=>'<div style="border:1px solid var(--line);border-radius:10px;padding:10px;background:var(--card)"><small style="color:var(--muted)">'+k+'</small><div style="font:700 20px system-ui">'+esc(v)+'</div></div>').join("")+'</div>'+
+  (conc&&!isDrop?'<p class="m">With '+esc(prepName)+': '+r1(ml,1)+' ml = '+r1(ml/5,2)+' teaspoon (5 ml) per dose'+(ml<1?' · use a 1 ml syringe':"")+'.</p>':"")+
+  (isDrop?'<p class="m">'+esc(prepName)+' · calculated at '+dpm+' drops per ml. Check the dropper on the bottle: drop size differs between brands; the ml dose is what matters.</p>':"")+
+  (warn.length?'<div class="note" style="border-left:4px solid var(--red)"><ul style="margin:0">'+warn.map(x=>'<li>'+esc(x)+'</li>').join("")+'</ul></div>':"")+
+  (c?'<p class="m" style="font-size:12px">'+esc(c.paed.note||"")+' Toxic dose: '+esc(c.toxic||"")+'</p>':"")+'<p class="m" style="font-size:12px">Check the indication, age limits and kidney function. The calculation does not replace clinical judgement.</p>'};
+ $('#pc [name=drug]').onchange=opts;$('#pc [name=wt]').oninput=calc;$('#pc [name=age]').oninput=calc;opts()}
+function fluidCalc(mb){mb.innerHTML='<div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">'+
+ '<div class="panel"><h3>Drip rate (drops per minute)</h3><div class="pb" id="fa"><div class="fr">'+fld("vol","Volume (ml)",{v:"500"})+fld("hrs","Over hours",{v:"8"})+fld("min","+ minutes",{v:"0"})+'</div><label class="f">Drip set<select name="df"><option value="20">Macro set, 20 drops/ml (most Indian sets)</option><option value="15">Macro set, 15 drops/ml</option><option value="10">Blood set, 10 drops/ml</option><option value="60">Micro set (paediatric), 60 drops/ml</option></select></label><div id="far"></div></div></div>'+
+ '<div class="panel"><h3>Child maintenance fluid (Holliday–Segar)</h3><div class="pb" id="fb"><div class="fr">'+fld("wt","Weight (kg)")+fld("deh","Dehydration %",{opts:["0","3","5","7","10"]})+'</div><div id="fbr"></div></div></div>'+
+ '<div class="panel"><h3>Severe dehydration: WHO Plan C</h3><div class="pb" id="fc"><div class="fr">'+fld("wt","Weight (kg)")+fld("age","Age",{opts:["Under 12 months","12 months and over"]})+'</div><div id="fcr"></div></div></div>'+
+ '<div class="panel"><h3>Burns: Parkland formula</h3><div class="pb" id="fd"><div class="fr">'+fld("wt","Weight (kg)")+fld("tbsa","Burn % TBSA")+fld("since","Hours since burn",{v:"0"})+'</div><div id="fdr"></div></div></div></div>';
+ const box=(L)=>'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-top:8px">'+L.map(([k,v,s])=>'<div style="border:1px solid var(--line);border-radius:10px;padding:10px;background:var(--card)"><small style="color:var(--muted)">'+k+'</small><div style="font:700 19px system-ui">'+esc(v)+'</div>'+(s?'<small>'+esc(s)+'</small>':"")+'</div>').join("")+'</div>';
+ const rate=(ml,minutes,df)=>({mlh:ml/minutes*60,dpm:ml*df/minutes});
+ const A=()=>{const f=readForm($("#fa")),v=+f.vol,t=(+f.hrs||0)*60+(+f.min||0),df=+f.df;if(!(v>0&&t>0)){$("#far").innerHTML="";return}const x=rate(v,t,df),end=new Date(Date.now()+t*60000);
+  $("#far").innerHTML=box([["Drops per minute",Math.round(x.dpm),"1 drop every "+r1(60/x.dpm,1)+" s"],["Rate",r1(x.mlh,0)+" ml/hour",df===60?"micro: drops/min = ml/hour":""],["Drops in 15 s",Math.round(x.dpm/4),"count for 15 s"],["Finishes",end.toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit"}),""]])+'<p class="m" style="font-size:12px">Drops/min = volume (ml) × drop factor ÷ time (minutes).</p>'};
+ const B=()=>{const f=readForm($("#fb")),w=+f.wt;if(!(w>0)){$("#fbr").innerHTML="";return}const day=w<=10?100*w:w<=20?1000+50*(w-10):1500+20*(w-20),hr=w<=10?4*w:w<=20?40+2*(w-10):60+(w-20),def=(+f.deh||0)*w*10;
+  $("#fbr").innerHTML=box([["Maintenance a day",r1(day,0)+" ml",""],["Maintenance per hour",r1(hr,0)+" ml/h",Math.round(hr)+" micro drops/min"]].concat(def?[["Deficit",r1(def,0)+" ml",f.deh+"% of "+w+" kg"],["Deficit + maintenance over 24 h",r1((def+day)/24,0)+" ml/h",Math.round((def+day)/24)+" micro drops/min"]]:[]))+'<p class="m" style="font-size:12px">100 ml/kg for the first 10 kg, 50 ml/kg for the next 10, 20 ml/kg after that (4-2-1 ml/kg/hour). Use isotonic fluid (e.g. 0.9% saline with 5% dextrose or Ringer lactate) in sick children; adjust in heart, kidney or brain disease. Adult maintenance is usually 2–2.5 L a day.</p>'};
+ const Cc=()=>{const f=readForm($("#fc")),w=+f.wt;if(!(w>0)){$("#fcr").innerHTML="";return}const inf=/Under/.test(f.age),a=30*w,b=70*w,ta=inf?60:30,tb=inf?300:150;
+  $("#fcr").innerHTML=box([["First "+(inf?"1 hour":"30 minutes"),r1(a,0)+" ml",r1(a/ta*60,0)+" ml/h · "+Math.round(a*20/ta)+" drops/min (20/ml)"],["Then "+(inf?"5 hours":"2½ hours"),r1(b,0)+" ml",r1(b/tb*60,0)+" ml/h · "+Math.round(b*20/tb)+" drops/min (20/ml)"]])+'<p class="m" style="font-size:12px">Ringer lactate (or normal saline) 100 ml/kg. Repeat the first part once if the radial pulse is still weak. Reassess every 15–30 minutes. Not for severe malnutrition.</p>'};
+ const D2=()=>{const f=readForm($("#fd")),w=+f.wt,t=+f.tbsa,h=+f.since||0;if(!(w>0&&t>0)){$("#fdr").innerHTML="";return}const tot=4*w*t,first=tot/2,left8=Math.max(0.5,8-h);
+  $("#fdr").innerHTML=box([["Total in 24 h",r1(tot,0)+" ml","Ringer lactate"],["First 8 h (from burn)",r1(first,0)+" ml",r1(first/left8,0)+" ml/h now · "+Math.round(first/left8*20/60)+" drops/min"],["Next 16 h",r1(first,0)+" ml",r1(first/16,0)+" ml/h · "+Math.round(first/16*20/60)+" drops/min"]])+'<p class="m" style="font-size:12px">4 ml × kg × %TBSA (2nd and 3rd degree only). Titrate to urine output 0.5 ml/kg/h in adults (1 ml/kg/h in children). Children also need maintenance fluid.</p>'};
+ $$("#fa input,#fa select").forEach(x=>x.oninput=x.onchange=A);$$("#fb input,#fb select").forEach(x=>x.oninput=x.onchange=B);$$("#fc input,#fc select").forEach(x=>x.oninput=x.onchange=Cc);$$("#fd input,#fd select").forEach(x=>x.oninput=x.onchange=D2);A()}
+const INF=[["","Custom",""],["dopamine","Dopamine","mcg/kg/min",200,50,[2,20]],["dobutamine","Dobutamine","mcg/kg/min",250,50,[2,20]],["noradrenaline","Noradrenaline","mcg/kg/min",4,50,[0.05,1]],["adrenaline","Adrenaline","mcg/kg/min",4,50,[0.05,1]],["ntg","Nitroglycerin","mcg/min",50,50,[5,200]],["insulin","Insulin (regular)","units/kg/hr",50,50,[0.05,0.1]],["heparin","Heparin","units/kg/hr",25000,50,[12,25]],["midazolam","Midazolam","mg/kg/hr",50,50,[0.02,0.2]],["furosemide","Furosemide","mg/kg/hr",100,50,[0.1,0.4]],["morphine","Morphine","mg/kg/hr",10,50,[0.01,0.04]],["labetalol","Labetalol","mg/hr",100,100,[30,120]],["esmolol","Esmolol","mcg/kg/min",2500,250,[50,300]]];
+function infCalc(mb){mb.innerHTML='<div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))"><div class="panel"><h3>Continuous infusion</h3><div class="pb" id="ia"><label class="f">Drug<select name="d">'+INF.map((x,i)=>'<option value="'+i+'">'+esc(x[1])+'</option>').join("")+'</select></label><div class="fr">'+fld("dose","Dose")+fld("unit","Unit",{opts:["mcg/kg/min","mg/kg/hr","mcg/min","mg/hr","units/hr","units/kg/hr"]})+fld("wt","Weight (kg)")+'</div><div class="fr">'+fld("amt","Drug in the bag / syringe")+fld("au","",{opts:["mg","units","mcg"]})+fld("vol","Total volume (ml)")+'</div><label class="f">Drip set (if no pump)<select name="df"><option value="60">Micro set, 60 drops/ml</option><option value="20">Macro set, 20 drops/ml</option><option value="15">Macro set, 15 drops/ml</option></select></label><div id="iar"></div></div></div>'+
+ '<div class="panel"><h3>Intermittent IV dose (in a small bag)</h3><div class="pb" id="ib"><div class="fr">'+fld("mg","Dose (mg)")+fld("ml","Diluted in (ml)",{v:"100"})+fld("min","Over (minutes)",{v:"30"})+'</div><label class="f">Drip set<select name="df"><option value="20">Macro set, 20 drops/ml</option><option value="15">Macro set, 15 drops/ml</option><option value="60">Micro set, 60 drops/ml</option></select></label><div id="ibr"></div><p class="m" style="font-size:12px">Example: paracetamol 1 g in 100 ml over 15 minutes; metronidazole 500 mg/100 ml over 30–60 minutes; vancomycin over at least 60 minutes.</p></div></div></div>';
+ const box=(L)=>'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-top:8px">'+L.map(([k,v,s])=>'<div style="border:1px solid var(--line);border-radius:10px;padding:10px;background:var(--card)"><small style="color:var(--muted)">'+k+'</small><div style="font:700 19px system-ui">'+esc(v)+'</div>'+(s?'<small>'+esc(s)+'</small>':"")+'</div>').join("")+'</div>';
+ const pre=()=>{const x=INF[+$('#ia [name=d]').value];if(!x[0])return;const f=$("#ia");$('[name=unit]',f).value=x[2];$('[name=amt]',f).value=x[3];$('[name=au]',f).value=/units/.test(x[2])?"units":"mg";$('[name=vol]',f).value=x[4];$('[name=dose]',f).value=x[5][0];A()};
+ const A=()=>{const f=readForm($("#ia")),x=INF[+f.d],w=+f.wt,dose=+f.dose,amt=+f.amt,vol=+f.vol,u=f.unit,df=+f.df;const out=$("#iar");
+  if(!(dose>0&&amt>0&&vol>0)){out.innerHTML='<div class="empty">Enter dose, drug amount and volume.</div>';return}
+  const perKg=/kg/.test(u);if(perKg&&!(w>0)){out.innerHTML='<div class="empty">Enter the weight.</div>';return}
+  const amtBase=f.au==="mcg"?amt/1000:amt,conc=amtBase/vol; // mg (or units) per ml
+  let perHour=u==="mcg/kg/min"?dose*w*60/1000:u==="mg/kg/hr"?dose*w:u==="mcg/min"?dose*60/1000:u==="mg/hr"?dose:u==="units/hr"?dose:dose*w;
+  const mlh=perHour/conc,dpm=mlh*df/60;const unitName=f.au==="units"?"units":"mg";
+  const warn=x&&x[5]&&x[2]===u&&(dose<x[5][0]||dose>x[5][1])?'<div class="note" style="border-left:4px solid var(--red)">'+esc(x[1])+' usual range is '+x[5][0]+'–'+x[5][1]+' '+esc(u)+'.</div>':"";
+  out.innerHTML=box([["Concentration",(unitName==="units"?r1(conc,1)+" units/ml":r1(conc,3)+" mg/ml"),unitName==="mg"?r1(conc*1000,1)+" mcg/ml":""],["Pump rate",r1(mlh,1)+" ml/hour",""],["Drops per minute",r1(dpm,1),df===60?"micro set: same as ml/hour":df+" drops/ml set"],["Drug per hour",r1(perHour,3)+" "+unitName,""]])+warn+'<p class="m" style="font-size:12px">ml/hour = dose per hour ÷ concentration. Use a syringe pump for vasoactive drugs, insulin and heparin whenever possible; a gravity drip is not accurate enough at low rates. Label the syringe with the drug, amount and volume.</p>'};
+ const B=()=>{const f=readForm($("#ib")),mg=+f.mg,ml=+f.ml,mn=+f.min,df=+f.df;if(!(ml>0&&mn>0)){$("#ibr").innerHTML="";return}$("#ibr").innerHTML=box([["Rate",r1(ml/mn*60,0)+" ml/hour",""],["Drops per minute",Math.round(ml*df/mn),"1 drop every "+r1(60/(ml*df/mn),1)+" s"]].concat(mg>0?[["Concentration",r1(mg/ml,2)+" mg/ml",r1(mg/mn,1)+" mg per minute"]]:[]))};
+ $('#ia [name=d]').onchange=pre;$$("#ia input,#ia select").forEach(x=>{if(x.name!=="d")x.oninput=x.onchange=A});$$("#ib input,#ib select").forEach(x=>x.oninput=x.onchange=B);A()}
+
 // ================= menu, notifications, modules =================
 let PLANF=null;
 const has=(f)=>!PLANF||PLANF[f]!==false;
 const MENU=[["","Dashboard",["doctor","staff","billing"],null],["beds","Beds",["doctor","staff","billing"],"ip"],["ot","Theatre",["doctor","staff","billing"],"ot"],["followups","Follow-ups",["doctor","staff","billing"],null],
  ["pharmacy","Pharmacy",["pharmacy"],null],["lab","Lab & scans",["lab","diagnostics"],null],["insurance","Insurance",["billing"],"insurance"],["homecare","Home care",["doctor","staff","billing"],"homecare"],
  ["camps","Camps",["doctor","staff","billing"],"mobileunit"],["accounts","Accounts",["billing"],"reports"],["messages","Messages",["doctor","staff","billing"],"chat"],
- ["bot","SRK Bot",["doctor","staff","billing","pharmacy","lab","diagnostics"],null],["er","Emergency",["doctor","staff","billing"],"er"],["store","Store",["doctor","staff","billing","pharmacy","lab","diagnostics"],"store"],["mrd","Records",["doctor","staff","billing"],"mrd"]];
+ ["bot","SRK Bot",["doctor","staff","billing","pharmacy","lab","diagnostics"],null],["er","Emergency",["doctor","staff","billing"],"er"],["store","Store",["doctor","staff","billing","pharmacy","lab","diagnostics"],"store"],["mrd","Records",["doctor","staff","billing"],"mrd"],["drugs","Drugs",["doctor","staff","pharmacy"],null]];
 const canSee=(roles)=>ME.role==="admin"||roles.includes(ME.role);
 async function ensureMe(){
  if(!ME.role){const m=await api("/api/me");CLIN=m.clinic||{};ME={name:m.user?.name,role:m.role,branch:m.user?.branch||""};$("#me").textContent=ME.name||"";$("#role").textContent=ROLE[ME.role]||ME.role}
@@ -5859,7 +5994,7 @@ route=async function(){
  if((m=h.match(/^#msg-(.+)$/)))return await pageMessages(m[1]);if(h==="#messages")return await pageMessages();
  if(h==="#bot"){BOT.open=true;BOT.tab=(location.hash==="#bot"&&BOT.last)?BOT.last:"bot";botDraw();history.replaceState(null,"",BOT.from||"#");return route()}
  BOT.from=h||"#";
- if(h==="#er")return await pageEmergency();if(h==="#store")return await pageStore();if(h==="#mrd")return await pageMrd();
+ if(h==="#er")return await pageEmergency();if(h==="#store")return await pageStore();if(h==="#mrd")return await pageMrd();if(h==="#drugs")return await pageDrugs();
  if(ME.role==="pharmacy")return await pagePharmacy();if(ME.role==="lab"||ME.role==="diagnostics")return await pageLab();
  return await dashboard()}catch(e){$("#app").innerHTML='<div class="empty">'+esc(e.message)+'</div>'}
 };
