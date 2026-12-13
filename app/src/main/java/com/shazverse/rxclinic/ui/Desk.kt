@@ -65,7 +65,8 @@ import java.time.format.DateTimeFormatter
 
 // ---------------- Certificates, referral letters, timeslips ----------------
 
-private val LETTER_TYPES = listOf("certificate" to "Medical certificate", "fitness" to "Fitness certificate", "referral" to "Referral letter", "timeslip" to "Timeslip")
+// The referral letter has its own full form (ReferralDialog, in Referral.kt).
+private val LETTER_TYPES = listOf("certificate" to "Medical certificate", "fitness" to "Fitness certificate", "timeslip" to "Timeslip")
 
 /**
  * Write and print a document for a patient. [patient] carries id, name, age, sex.

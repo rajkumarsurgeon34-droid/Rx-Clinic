@@ -249,6 +249,7 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
     var stockText by remember { mutableStateOf("") }
     val history = remember { mutableStateListOf<JSONObject>() }
     var letterOpen by remember { mutableStateOf(false) }
+    var referOpen by remember { mutableStateOf(false) }
     // Drug search (RxNorm) and allergy cross-check (RxClass), through the server
     var drugHits by remember { mutableStateOf<JSONObject?>(null) }
     var drugBusy by remember { mutableStateOf(false) }
@@ -730,6 +731,7 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
                         }, modifier = Modifier.weight(1f)) { Text("Print / PDF") }
                         OutlinedButton(onClick = { letterOpen = true }, modifier = Modifier.weight(1f)) { Text("Certificate / letter") }
                     }
+                    OutlinedButton(onClick = { referOpen = true }, modifier = Modifier.fillMaxWidth()) { Text("Referral letter") }
                     Text("AI suggestions are for the doctor to verify. Nothing reaches the prescription until you add it.", color = Ui.Muted, fontSize = 12.sp)
                 }
             }
@@ -745,6 +747,29 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
             if (rx.isNotEmpty()) append("Treatment given: " + rx.joinToString(", ") { it.line() } + ".")
         }
         LetterDialog(vm, session, v.optJSONObject("patient") ?: JSONObject(), visitId, finalDx.ifBlank { provisional }, summary, onDismiss = { letterOpen = false })
+    }
+    if (referOpen) visit?.let { v ->
+        val cs = v.optJSONObject("caseSheet")
+        val past = cs?.optJSONObject("past")
+        val prefill = mapOf(
+            "history" to buildString {
+                cs.objs("chiefComplaints").joinToString(", ") { it.str("complaint") + if (it.str("duration").isNotBlank()) " for " + it.str("duration") else "" }
+                    .takeIf { it.isNotBlank() }?.let { append(it).append(". ") }
+                cs.str("hpi").takeIf { it.isNotBlank() }?.let { append(it) }
+            }.trim(),
+            "past" to listOf("Medical" to past.str("medical"), "Surgical" to past.str("surgical"), "Medicines" to past.str("drugs"))
+                .filter { it.second.isNotBlank() }.joinToString(". ") { "${it.first}: ${it.second}" }
+                .let { (if (it.isBlank()) "" else "$it. ") + "Allergy: " + past.str("allergies").ifBlank { "none known" } },
+            "exam" to exam,
+            "vitals" to listOf("bp" to "BP", "pulse" to "Pulse", "rr" to "RR", "temp" to "Temp", "spo2" to "SpO2", "rbs" to "RBS", "weight" to "Wt")
+                .filter { !vitals[it.first].isNullOrBlank() }.joinToString(", ") { "${it.second} ${vitals[it.first]}" },
+            "invest" to (orders.filter { it.str("status") == "reported" }.joinToString("\n") { o ->
+                o.str("test") + ": " + listOf(o.str("result"), o.str("impression").let { if (it.isBlank()) "" else "Impression: $it" }).filter { it.isNotBlank() }.joinToString(" ").replace(Regex("\\s+"), " ").take(400)
+            } + if (resultsText.isNotBlank()) "\n" + resultsText else "").trim(),
+            "dx" to finalDx.ifBlank { provisional },
+            "treat" to rx.joinToString("\n") { it.line() },
+        )
+        ReferralDialog(vm, session, v.optJSONObject("patient") ?: JSONObject(), visitId, prefill, onDismiss = { referOpen = false })
     }
     infoFor?.let { g -> DrugInfoDialog(api, session, visitId, g, onDismiss = { infoFor = null }) }
 }
