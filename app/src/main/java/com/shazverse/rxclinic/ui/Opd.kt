@@ -767,7 +767,7 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
                 o.str("test") + ": " + listOf(o.str("result"), o.str("impression").let { if (it.isBlank()) "" else "Impression: $it" }).filter { it.isNotBlank() }.joinToString(" ").replace(Regex("\\s+"), " ").take(400)
             } + if (resultsText.isNotBlank()) "\n" + resultsText else "").trim(),
             "dx" to finalDx.ifBlank { provisional },
-            "treat" to rx.joinToString("\n") { it.line() },
+            "treat" to rx.joinToString("\n") { "${it.line()} ${it.dose} ${it.frequency} ${it.timing} × ${it.duration}".replace(Regex(" +"), " ").trim() },
         )
         ReferralDialog(vm, session, v.optJSONObject("patient") ?: JSONObject(), visitId, prefill, onDismiss = { referOpen = false })
     }
