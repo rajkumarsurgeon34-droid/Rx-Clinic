@@ -3506,6 +3506,28 @@ async function handle(request, env) {
       return json({ read, text: reportLines(read) });
     }
 
+    // ----- referral letters (OPD visit or admission) and the list of referral centres -----
+    case "/api/referral/save": {
+      const me = await requireUser(env, body.session, ["doctor"]);
+      const r = Object.fromEntries(Object.entries(body.referral || {}).slice(0, 40).map(([k, v]) => [clean(k, 40), clean(v, 4000)]));
+      if (!r.centre || !r.reason) throw new HttpError(400, "Enter the referral centre and the reason");
+      const coll = body.admissionId ? "admissions" : "visits", id = String(body.admissionId || body.visitId || "");
+      const doc = await getDoc(env, coll, id);
+      if (!doc) throw new HttpError(404, "Not found");
+      doc.referrals = (doc.referrals || []).concat([{ ...r, at: Date.now(), by: me.user.name || me.role }]).slice(-20);
+      await putDoc(env, coll, id, doc);
+      const ck = "c:" + String(r.centre).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 80);
+      const old = (await getDoc(env, "refcentres", ck)) || {};
+      await putDoc(env, "refcentres", ck, { name: clean(r.centre, 120), dept: clean(r.dept, 80) || old.dept || "", phone: clean(r.centrePhone, 20) || old.phone || "", address: clean(r.centreAddress, 200) || old.address || "", n: (old.n || 0) + 1, last: Date.now() });
+      return json({ ok: true, referrals: doc.referrals });
+    }
+
+    case "/api/referral/centres": {
+      await requireUser(env, body.session, ["doctor", "staff"]);
+      const list = (await listDocs(env, "refcentres")).sort((a, b) => (b.n || 0) - (a.n || 0)).slice(0, 100).map((c) => ({ name: c.name, dept: c.dept, phone: c.phone, address: c.address }));
+      return json({ centres: list });
+    }
+
     // ----- drug formulary: every medicine in the pharmacy plus the Rx Clinic reference, with a full monograph -----
     case "/api/drugs/list": {
       await requireUser(env, body.session, ["doctor", "pharmacy", "staff"]);
@@ -4252,7 +4274,7 @@ function drawChart(){
  '<h4>ABHA <button id="abh" title="Add ABHA">+</button></h4><p style="font-family:ui-monospace,monospace;font-size:12px">'+esc([p.abha,p.abhaAddress].filter(Boolean).join(" · ")||"–")+'</p>'+
  '<h4>Allergy <button data-flag="allergy" title="Edit allergy">+</button></h4><p style="color:'+(C.flags.allergy?"var(--red)":"inherit")+'">'+esc(C.flags.allergy||"–")+'</p>'+
  '<h4>Remarks <button data-flag="remarks" title="Edit remarks">+</button></h4><p>'+esc(C.flags.remarks||"–")+'</p><div style="padding:8px 10px"><button class="btn" onclick="location.hash=\\'\\'">‹ All patients</button></div></aside>';
- const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["voice","Voice note","asmt"],["body","Body diagram","asmt"],["home","Home"],["tl","Timeline","hist"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"]];
+ const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["voice","Voice note","asmt"],["body","Body diagram","asmt"],["home","Home"],["tl","Timeline","hist"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"],["refer","Referral","req"]];
  $("#app").innerHTML='<div class="chart">'+side+'<section><div class="tabs">'+tabs.map(([k,l,i])=>'<button data-t="'+k+'" class="'+(TAB===k?"on":"")+'">'+ic(i||k)+l+'</button>').join("")+'</div><div id="pane"></div></section></div>';
  $$(".tabs button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;drawChart()});
  $$("[data-go]").forEach(b=>b.onclick=()=>{TAB=b.dataset.go;drawChart()});
@@ -4261,7 +4283,7 @@ function drawChart(){
   $("#abs").onclick=async()=>{try{const r=await api("/api/patients/update",{id:pid,patient:{abha:$("#abn").value,abhaAddress:$("#aba").value}});Object.assign(C.patient||{},{abha:r.patient.abha,abhaAddress:r.patient.abhaAddress});$$(".modal").forEach(m=>m.remove());toast("ABHA saved");drawChart()}catch(e){toast(e.message)}}});
  $$("[data-flag]").forEach(b=>b.onclick=async()=>{const k=b.dataset.flag;const pid=p.id||v.patient?.id;if(!pid)return toast("This patient has no Patient ID yet");
   const x=prompt2(k==="allergy"?"Allergies (drugs, food)":"Remarks",C.flags[k],async(val)=>{await api("/api/hmis/flags",{patientId:pid,[k]:val});C.flags[k]=val;drawChart();toast("Saved")})});
- ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,voice:paneVoice,body:paneBody,home:paneHome,tl:paneTimeline,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests}[TAB])();
+ ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,voice:paneVoice,body:paneBody,home:paneHome,tl:paneTimeline,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests,refer:paneReferral}[TAB])();
 }
 function prompt2(title,val,onOk){const m=document.createElement("div");m.className="modal";m.innerHTML='<div><h3 style="margin-top:0">'+esc(title)+'</h3><textarea id="pv" rows="4" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:8px">'+esc(val||"")+'</textarea><div class="acts" style="margin-top:10px"><button class="btn" id="pc">Cancel</button><button class="btn p" id="po">Save</button></div></div>';
  document.body.appendChild(m);$("#pc",m).onclick=()=>m.remove();$("#po",m).onclick=async()=>{try{await onOk($("#pv",m).value);m.remove()}catch(e){toast(e.message)}}}
@@ -4597,10 +4619,10 @@ function drawIp(){
  '<dl><dt>IP number</dt><dd>'+esc(a.no)+'</dd><dt>Ward / bed</dt><dd>'+esc(a.ward)+' · '+esc(a.bed||"–")+'</dd><dt>Admitted</dt><dd>'+tm(a.admittedAt)+'</dd>'+(a.dischargedAt?'<dt>Discharged</dt><dd>'+tm(a.dischargedAt)+'</dd>':"")+'<dt>Consultant</dt><dd>'+esc(a.doctor||"")+'</dd><dt>Reason</dt><dd>'+esc(a.reason||"")+'</dd></dl>'+
  '<h4>Latest vitals <button data-it="nurse" title="Add vitals">+</button></h4><div class="vit">'+[["temp","Temp","°F"],["pulse","Pulse",""],["bp","BP",""],["rr","RR",""],["spo2","SpO₂","%"],["rbs","RBS",""],["pain","Pain",""]].map(([k,l,u])=>'<span>'+l+'</span><b class="'+(hi(k,vit[k])?"hi":"")+'">'+(vit[k]?esc(vit[k])+(u?" "+u:""):"–")+'</b>').join("")+'</div>'+
  '<h4>Allergy</h4><p style="color:'+(IPD.flags.allergy?"var(--red)":"inherit")+'">'+esc(IPD.flags.allergy||"–")+'</p><div style="padding:8px 10px"><button class="btn" onclick="location.hash=\\'\\'">‹ All patients</button></div></aside>';
- const tabs=[["over","Overview","home"],["round","Ward rounds","asmt"],["nurse","Nursing","mon"],["meds","Medicines","med"],["ord","Orders & results","res"],["sx","Surgery","req"],["bill","Billing","ord"],["dis","Discharge","hist"]];
+ const tabs=[["over","Overview","home"],["round","Ward rounds","asmt"],["nurse","Nursing","mon"],["meds","Medicines","med"],["ord","Orders & results","res"],["sx","Surgery","req"],["bill","Billing","ord"],["dis","Discharge","hist"],["refer","Referral","req"]];
  $("#app").innerHTML='<div class="chart">'+side+'<section><div class="tabs">'+tabs.map(([k,l,i])=>'<button data-t="'+k+'" class="'+(ITAB===k?"on":"")+'">'+ic(i)+l+'</button>').join("")+'</div><div id="pane"></div></section></div>';
  $$(".tabs button").forEach(b=>b.onclick=()=>{ITAB=b.dataset.t;drawIp()});$$("[data-it]").forEach(b=>b.onclick=()=>{ITAB=b.dataset.it;drawIp()});
- ({over:ipOver,round:ipRounds,nurse:ipNursing,meds:ipMeds,ord:ipOrders,sx:ipSurgery,bill:ipBill,dis:ipDischarge}[ITAB])();
+ ({over:ipOver,round:ipRounds,nurse:ipNursing,meds:ipMeds,ord:ipOrders,sx:ipSurgery,bill:ipBill,dis:ipDischarge,refer:ipReferral}[ITAB])();
 }
 async function ipRec(kind,b){const a=IPD.admission;try{await api("/api/hmis/ip/record",Object.assign({admissionId:a.id,kind},b));toast("Saved");ipChart(a.id,true)}catch(e){toast(e.message)}}
 const noteHtml=(n)=>'<div class="note"><h5>'+esc({round:"Ward round",progress:"Progress note",nursing:"Nursing note",procedure:"Procedure note"}[n.type]||n.type)+'</h5><div class="m">'+tm(n.at)+' · '+esc(n.by)+'</div><dl>'+Object.entries(n.fields).filter(([,x])=>x).map(([k,x])=>'<dt>'+esc(k)+'</dt><dd>'+esc(x)+'</dd>').join("")+'</dl></div>';
@@ -5246,6 +5268,52 @@ function infCalc(mb){mb.innerHTML='<div class="grid2" style="grid-template-colum
   out.innerHTML=box([["Concentration",(unitName==="units"?r1(conc,1)+" units/ml":r1(conc,3)+" mg/ml"),unitName==="mg"?r1(conc*1000,1)+" mcg/ml":""],["Pump rate",r1(mlh,1)+" ml/hour",""],["Drops per minute",r1(dpm,1),df===60?"micro set: same as ml/hour":df+" drops/ml set"],["Drug per hour",r1(perHour,3)+" "+unitName,""]])+warn+'<p class="m" style="font-size:12px">ml/hour = dose per hour ÷ concentration. Use a syringe pump for vasoactive drugs, insulin and heparin whenever possible; a gravity drip is not accurate enough at low rates. Label the syringe with the drug, amount and volume.</p>'};
  const B=()=>{const f=readForm($("#ib")),mg=+f.mg,ml=+f.ml,mn=+f.min,df=+f.df;if(!(ml>0&&mn>0)){$("#ibr").innerHTML="";return}$("#ibr").innerHTML=box([["Rate",r1(ml/mn*60,0)+" ml/hour",""],["Drops per minute",Math.round(ml*df/mn),"1 drop every "+r1(60/(ml*df/mn),1)+" s"]].concat(mg>0?[["Concentration",r1(mg/ml,2)+" mg/ml",r1(mg/mn,1)+" mg per minute"]]:[]))};
  $('#ia [name=d]').onchange=pre;$$("#ia input,#ia select").forEach(x=>{if(x.name!=="d")x.oninput=x.onchange=A});$$("#ib input,#ib select").forEach(x=>x.oninput=x.onchange=B);A()}
+
+// ---------- referral letter: from the history, examination and investigations, for OPD and inpatients ----------
+const RF_FIELDS=[["reason","Reason for referral",3],["history","History (complaints and history of present illness)",4],["past","Past history, medicines and allergy",2],["exam","Examination findings",4],["vitals","Vitals at referral",1],["invest","Investigations done",4],["dx","Provisional diagnosis",2],["treat","Treatment given",3],["condition","Condition at referral",1]];
+function refDefaults(){if(C&&C.visit&&!(location.hash||"").startsWith("#ip-")){const v=C.visit,p=C.patient||v.patient||{},cs=v.caseSheet||{},W=v.work||{},vit=latestVitals();
+  const cc=(v.complaints||[]).filter(c=>c.kind!=="ros");const n=(v.notes||[]).slice(-1)[0];const past=cs.past||{};
+  return {p,doctor:v.doctor&&v.doctor.name?v.doctor:{name:ME.name,qual:ME.qual,reg:ME.reg},list:v.referrals||[],target:{visitId:v.id},
+   f:{history:(cc.length?cc.map(c=>c.complaint+(c.duration?" for "+c.duration+" "+(c.durUnit||"days"):"")).join(", "):(cs.chiefComplaints||[]).map(c=>c.complaint+(c.duration?" – "+c.duration:"")).join(", "))+((v.hopi||cs.hpi)?". "+(v.hopi||cs.hpi):""),
+    past:[past.medical&&"Medical: "+past.medical,past.surgical&&"Surgical: "+past.surgical,past.drugs&&"Medicines: "+past.drugs,"Allergy: "+([past.allergies,C.flags&&C.flags.allergy].filter(Boolean).join("; ")||"none known")].filter(Boolean).join(". "),
+    exam:[n?Object.entries(n.fields).filter(([,x])=>x&&x.length).map(([k,x])=>k+": "+(Array.isArray(x)?x.join(", "):x)).join("\\n"):"",typeof bodyText==="function"?bodyText(v):""].filter(Boolean).join("\\n"),
+    vitals:[["bp","BP"],["pulse","Pulse"],["rr","RR"],["temp","Temp"],["spo2","SpO₂"],["rbs","RBS"],["weight","Wt"]].filter(([k])=>vit[k]).map(([k,l])=>l+" "+vit[k]).join(", "),
+    invest:(C.orders||[]).map(o=>o.test+": "+(o.status==="reported"?[o.result,o.impression&&"Impression: "+o.impression].filter(Boolean).join(" ").replace(/\\s+/g," ").slice(0,400):"pending")).join("\\n"),
+    dx:W.finalDx||W.provisional||(v.rx&&v.rx.dx)||"",treat:((v.rx&&v.rx.items)||[]).map(i=>[i.form,i.generic,i.strength,i.dose,i.frequency].filter(Boolean).join(" ")).join("\\n")},case:()=>aiCase(true)}}
+ const a=IPD.admission,p=IPD.patient||a.patient||{},ds=(a.dischargeSummary&&a.dischargeSummary.fields)||{},vl=(a.vitalsLog||[]).slice(-1)[0],nn=(a.notes||[]).filter(x=>x.type!=="nursing").slice(-1)[0];
+ return {p,doctor:{name:a.doctor||ME.name,qual:ME.qual,reg:ME.reg},list:a.referrals||[],target:{admissionId:a.id},
+  f:{history:"Admitted on "+tm(a.admittedAt)+" ("+(a.ward||"")+" "+(a.bed||"")+") for "+(a.reason||"")+(ds["Presenting complaints"]?". "+ds["Presenting complaints"]:""),past:"Allergy: "+((IPD.flags&&IPD.flags.allergy)||"none known"),
+   exam:nn?Object.entries(nn.fields).filter(([,x])=>x).map(([k,x])=>k+": "+x).join("\\n"):"",vitals:vl?Object.entries(vl.vitals).filter(([,x])=>x).map(([k,x])=>k+" "+x).join(", "):"",
+   invest:(IPD.orders||[]).map(o=>o.test+": "+(o.status==="reported"?[o.result,o.impression&&"Impression: "+o.impression].filter(Boolean).join(" ").replace(/\\s+/g," ").slice(0,400):"pending")).join("\\n"),
+   dx:ds["Final diagnosis"]||a.reason||"",treat:[(a.drugs||[]).filter(d=>d.active!==false).map(d=>[d.name,d.dose,d.route,d.freq].filter(Boolean).join(" ")).join("\\n"),(IPD.surgeries||[]).map(r=>"Operation: "+((r.ot&&r.ot.opnote&&r.ot.opnote.procedure)||r.fields.procedure)+" on "+r.date).join("\\n")].filter(Boolean).join("\\n")},case:()=>ipCase()}}
+async function paneReferral(){const D=refDefaults(),pane=$("#pane");let centres=[];try{centres=(await api("/api/referral/centres")).centres||[]}catch{}
+ const last=D.list.slice(-1)[0];
+ pane.innerHTML='<div class="grid2" style="grid-template-columns:minmax(0,1.6fr) minmax(0,.8fr)"><div class="panel"><h3>Referral letter</h3><div class="pb" id="rff"><div class="fr">'+fld("date","Referral date",{v:today()})+fld("urgency","Urgency",{opts:["Routine","Urgent","Emergency"]})+'</div>'+
+ '<datalist id="rcl">'+centres.map(c=>'<option value="'+esc(c.name)+'">'+esc([c.dept,c.city].filter(Boolean).join(" · "))+'</option>').join("")+'</datalist><div class="fr"><label class="f">Referral centre (hospital)<input name="centre" list="rcl" placeholder="e.g. Government Rajaji Hospital, Madurai"></label>'+fld("dept","Department / speciality",{ph:"e.g. Neurosurgery"})+'</div><div class="fr">'+fld("toDoctor","To doctor (optional)")+fld("centrePhone","Centre phone")+fld("centreAddress","Centre address / city")+'</div>'+
+ RF_FIELDS.map(([k,l,r])=>fld(k,l,{rows:r,v:D.f[k]||""})).join("")+
+ '<div class="fr">'+fld("transport","Mode of transport",{opts:["","Own vehicle","Hospital ambulance","108 ambulance","Ambulance with doctor","Ambulance with nurse"]})+fld("escort","Escort / attender")+fld("docs","Documents sent",{v:"Reports, films/CD, prescription"})+'</div>'+
+ '<div class="fr">'+fld("refDoctor","Referring doctor",{v:D.doctor.name||""})+fld("refQual","Qualification",{v:D.doctor.qual||""})+fld("refReg","Reg. No.",{v:D.doctor.reg||""})+fld("refPhone","Contact number",{v:(CLIN&&CLIN.phone)||""})+'</div>'+
+ '<div class="acts">'+(isDoc()?'<button class="btn" id="rai">Write with AI</button>':"")+'<button class="btn" id="rpr">Print</button><button class="btn" id="rwa"><span style="color:#25d366">●</span> WhatsApp</button><button class="btn p" id="rsv">Save referral</button></div><div id="raiw"></div></div></div>'+
+ '<div class="panel"><h3>Referrals of this '+(D.target.visitId?"visit":"admission")+'</h3><div class="pb">'+(D.list.length?D.list.slice().reverse().map((r,i)=>'<div class="note" style="margin-bottom:8px"><h5>'+esc(r.centre)+(r.dept?" · "+esc(r.dept):"")+'</h5><div class="m">'+esc(r.date)+' · '+esc(r.urgency||"")+' · '+esc(r.refDoctor||"")+'</div><p>'+esc(r.reason||"")+'</p><button class="btn" data-rp="'+(D.list.length-1-i)+'">Print</button></div>').join(""):'<div class="empty">No referral yet.</div>')+'</div></div></div>';
+ const F=$("#rff");$('[name=centre]',F).onchange=e=>{const c=centres.find(x=>x.name===e.target.value);if(c){["dept","centrePhone","centreAddress"].forEach(k=>{const x=$('[name='+k+']',F);if(x&&!x.value)x.value=c[k==="centreAddress"?"address":k==="centrePhone"?"phone":"dept"]||""})}};
+ const read=()=>readForm(F),need=r=>{if(!r.centre)return "Enter the referral centre";if(!r.reason)return "Enter the reason for referral";return ""};
+ $("#rsv").onclick=async()=>{const r=read(),e=need(r);if(e)return toast(e);try{await api("/api/referral/save",Object.assign({referral:r},D.target));toast("Referral saved");D.target.visitId?chart(C.visit.id,true):ipChart(IPD.admission.id,true)}catch(x){toast(x.message)}};
+ $("#rpr").onclick=()=>{const r=read(),e=need(r);if(e)return toast(e);printReferral(r,D.p)};
+ $$("[data-rp]").forEach(b=>b.onclick=()=>printReferral(D.list[+b.dataset.rp],D.p));
+ $("#rwa").onclick=()=>{const r=read(),e=need(r);if(e)return toast(e);const to=String(r.centrePhone||"").replace(/\\D/g,"").slice(-10);const txt="*Referral* from "+((CLIN&&CLIN.name)||"Rx Clinic")+"\\nTo: "+[r.toDoctor,r.dept,r.centre].filter(Boolean).join(", ")+"\\nPatient: "+D.p.name+", "+[D.p.age?D.p.age+" y":"",D.p.sex].filter(Boolean).join(" ")+" ("+(D.p.card||D.p.id||"")+")\\nUrgency: "+r.urgency+"\\n\\nReason: "+r.reason+"\\nDiagnosis: "+r.dx+"\\nVitals: "+r.vitals+"\\nCondition: "+r.condition+"\\n\\nReferring doctor: "+r.refDoctor+(r.refPhone?" ("+r.refPhone+")":"");if(to.length===10)waSend(to,txt);else{navigator.clipboard&&navigator.clipboard.writeText(txt);toast("No 10-digit centre number: message copied")}};
+ $("#rai")&&($("#rai").onclick=async()=>{const b=$("#rai");b.disabled=true;b.textContent="Writing…";const r=read();
+  try{const j=await aiJson("You are a doctor in India writing a referral letter to another hospital. Use only the facts below; do not invent findings or results. Be concise and clinical. Referral to: "+[r.dept,r.centre].filter(Boolean).join(", ")+". Reason given by the doctor: "+(r.reason||"not yet written")+". Urgency: "+r.urgency+".\\nCase:\\n"+D.case()+"\\nCurrent form (may be edited by the doctor):\\n"+RF_FIELDS.map(([k,l])=>l+": "+(r[k]||"")).join("\\n")+"\\nReply ONLY JSON {\\"reason\\":\\"clear reason, e.g. needs neurosurgical evaluation and CT-guided management not available here\\",\\"history\\":\\"\\",\\"past\\":\\"\\",\\"exam\\":\\"\\",\\"invest\\":\\"key results with abnormal values first\\",\\"dx\\":\\"\\",\\"treat\\":\\"treatment given here with doses and times\\",\\"condition\\":\\"\\",\\"questions\\":[\\"what we would like the receiving team to do\\"]}");
+   const before={};RF_FIELDS.forEach(([k])=>{before[k]=$('[name='+k+']',F).value});
+   RF_FIELDS.forEach(([k])=>{if(j[k]){const x=$('[name='+k+']',F);x.value=j[k]}});if((j.questions||[]).filter(Boolean).length){const x=$('[name=reason]',F);x.value=x.value.trim()+"\\nRequest: "+j.questions.filter(Boolean).join("; ")}
+   $("#raiw").innerHTML='<div class="aibox"><small>AI rewrote the form from the case. Check every section.</small> <button class="btn" id="rund">Undo</button></div>';$("#rund").onclick=()=>{RF_FIELDS.forEach(([k])=>{$('[name='+k+']',F).value=before[k]});$("#raiw").innerHTML=""}}catch(e){toast(e.message)}
+  b.disabled=false;b.textContent="Write with AI"})}
+function printReferral(r,p){const row=(l,x)=>x?'<h2>'+esc(l)+'</h2><div style="white-space:pre-wrap">'+esc(x)+'</div>':"";
+ const body='<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px"><h2 style="font-size:18px;margin:4px 0">Referral letter</h2><b style="color:'+(r.urgency==="Emergency"?"#c62828":r.urgency==="Urgent"?"#b26a00":"#0f5f6b")+'">'+esc(r.urgency||"")+'</b></div>'+
+ '<p style="margin:2px 0"><b>To:</b> '+esc([r.toDoctor,r.dept].filter(Boolean).join(", "))+'<br><b>'+esc(r.centre||"")+'</b>'+(r.centreAddress?", "+esc(r.centreAddress):"")+(r.centrePhone?" · ☎ "+esc(r.centrePhone):"")+'</p><p style="margin:6px 0">Respected Sir / Madam, I am referring the above patient for your expert opinion and further management.</p>'+
+ RF_FIELDS.map(([k,l])=>row(l,r[k])).join("")+'<h2>Transfer</h2><p style="margin:0">'+esc([r.transport&&"Transport: "+r.transport,r.escort&&"Escort: "+r.escort,r.docs&&"Documents sent: "+r.docs].filter(Boolean).join(" · "))+'</p>'+
+ '<p class="note">Kindly send your findings and advice back with the patient. Contact: '+esc(r.refDoctor||"")+(r.refPhone?", "+esc(r.refPhone):"")+'.</p>';
+ printDoc(letterhead({title:"Referral",patient:p,doctor:{name:r.refDoctor,qual:r.refQual,reg:r.refReg},extra:'<span>Referral date</span><b>'+esc(dt(r.date||today()))+'</b>',body}))}
+function ipReferral(){return paneReferral()}
 
 // ================= menu, notifications, modules =================
 let PLANF=null;
