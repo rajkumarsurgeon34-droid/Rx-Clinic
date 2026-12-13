@@ -968,6 +968,38 @@ async function aiReadFile(env, file, b64, context) {
   throw new HttpError(503, "Reading report photos and PDFs needs the OPENAI_API_KEY (or ANTHROPIC_API_KEY) secret in the worker settings.");
 }
 
+const SERIES_PROMPT = `You read a CT or MRI study (or a recorded scan video) for a qualified doctor in India. The images are grids of slices taken from one series, in order from left to right and top to bottom; each tile is labelled with its number, its slice number out of the total and, when known, its position in mm or time in seconds. When two grids show the same slices in different CT windows (for example lung and mediastinal), read each with its window.
+Read it the way a radiologist scrolls through a series: identify the body part, plane and sequence or phase; check every structure systematically, comparing it with normal anatomy and the normal values below; for each abnormal finding say where it is and on which tiles or slices. Report only what you can actually see; small lesions between the sampled slices can be missed, so say what the full series should be checked for.
+Then give the impression, differential diagnosis, the most likely diagnosis with your confidence, any critical finding needing urgent action, and further imaging or tests. Suggest; the radiologist's report and the doctor decide.
+${IMAGING_NORMALS}
+Reply with ONLY this JSON:
+{"imageType":"image","reportType":"e.g. CT brain plain, axial","reportDate":"","findings":[],"imagingFindings":"","normalComparison":[{"structure":"","finding":"","normal":"","status":"normal|abnormal","slices":""}],"impression":"","critical":[""],"differentials":[{"diagnosis":"","likelihood":"high|moderate|low","basis":""}],"suggestedDiagnosis":"","confidence":"low|moderate|high","limitations":"","furtherTests":[{"name":"","reason":""}],"unreadable":""}`;
+
+/** Several images in one vision request (CT / MRI slice grids). */
+async function aiReadImages(env, imgs, text) {
+  if (env.ANTHROPIC_API_KEY) {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST", headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      body: JSON.stringify({ model: env.CLAUDE_MODEL || "claude-sonnet-5-5", max_tokens: 3500, system: DOCTOR_SYSTEM + "\n\nReply with only one valid JSON object and no other text.",
+        messages: [{ role: "user", content: [...imgs.map((x) => ({ type: "image", source: { type: "base64", media_type: x.type, data: x.b64 } })), { type: "text", text }] }] }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new HttpError(502, data?.error?.message || `AI error (${res.status})`);
+    return parseJsonReply((data.content || []).filter((c) => c.type === "text").map((c) => c.text).join(""));
+  }
+  if (env.OPENAI_API_KEY) {
+    const res = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST", headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: env.OPENAI_VISION_MODEL || env.OPENAI_MODEL || "gpt-4o-mini", response_format: { type: "json_object" },
+        messages: [{ role: "system", content: DOCTOR_SYSTEM }, { role: "user", content: [{ type: "text", text }, ...imgs.map((x) => ({ type: "image_url", image_url: { url: `data:${x.type};base64,${x.b64}`, detail: "high" } }))] }] }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new HttpError(502, data?.error?.message || `AI error (${res.status})`);
+    return parseJsonReply(data?.choices?.[0]?.message?.content || "");
+  }
+  throw new HttpError(503, "Reading CT and MRI images needs the OPENAI_API_KEY (or ANTHROPIC_API_KEY) secret in the worker settings.");
+}
+
 /** One line per finding, for the doctor's results box. */
 function reportLines(r) {
   const f = (r.findings || []).filter((x) => x && x.test).map((x) => `${x.test} ${x.value || ""}${x.unit ? " " + x.unit : ""}${x.flag && x.flag !== "normal" ? " (" + x.flag + ")" : ""}`.trim());
@@ -3148,6 +3180,27 @@ async function handle(request, env) {
       return json({ read, text: reportLines(read) });
     }
 
+    case "/api/ai/series": {
+      const me = await requireUser(env, body.session, ["doctor"]);
+      await rateLimit(env, request, "aiseries", 30, 60);
+      const ids = (Array.isArray(body.fileIds) ? body.fileIds : []).slice(0, 3).map(String);
+      if (!ids.length) throw new HttpError(400, "No slices to read");
+      const imgs = [];
+      for (const id of ids) {
+        const f = await getDoc(env, "files", id);
+        if (!f || !/^image\//.test(f.type)) throw new HttpError(404, "Slice grid not found");
+        let b64 = f.data || "";
+        if (f.r2) { const obj = env.FILES ? await env.FILES.get(f.r2) : null; if (!obj) throw new HttpError(404, "File not found in storage"); b64 = await obj.text(); }
+        imgs.push({ type: f.type, b64, id, f });
+      }
+      const se = body.series || {}, c = (k, n) => clean(se[k], n || 80);
+      const about = `Study: ${[c("modality"), c("bodyPart"), c("study"), c("series")].filter(Boolean).join(", ") || "not stated"}. ${se.video ? "Taken from a recorded video or images of the scan." : "From DICOM."} ${Number(se.sent) || "?"} of ${Number(se.total) || "?"} slices sent${se.marked ? " (chosen by the doctor as key slices)" : " (evenly spaced through the series)"}${c("thickness") ? "; slice thickness " + c("thickness") + " mm" : ""}${c("windows") ? "; CT window: " + c("windows") : ""}. Tiles: ${clean(se.labels, 1500)}.`;
+      const read = await aiReadImages(env, imgs, SERIES_PROMPT + "\n\n" + about + (body.context ? "\n\nClinical context:\n" + clean(body.context, 6000) : ""));
+      const stamp = { result: sanitize(read), at: Date.now(), by: me.user.name || me.role };
+      for (const x of imgs) { x.f.aiRead = stamp; await putDoc(env, "files", x.id, x.f); }
+      return json({ read, text: reportLines(read) });
+    }
+
     // ----- AI (OpenAI), for the doctor's tools -----
     // ----- SRK Bot (AI assistant for every staff login) and the hospital's own staff chat room -----
     case "/api/bot/ask": {
@@ -4615,9 +4668,10 @@ const _paneResults=paneResults;
 paneResults=async function(){_paneResults();const p=C.patient||C.visit.patient||{};if(!p.id)return;
  let files=[];try{files=(await api("/api/files/list",{patientId:p.id})).files}catch{}
  const box=document.createElement("div");box.className="panel";box.style.marginTop="12px";
- box.innerHTML='<h3>Report files (photos and PDFs) <small>'+files.length+'</small></h3><div class="pb"><div class="acts" style="justify-content:flex-start"><button class="btn p" id="up">Upload a report, X-ray or scan (photo, PDF or DICOM)</button></div>'+files.map(f=>'<div style="display:flex;gap:10px;align-items:center"><button class="btn" data-fv="'+f.id+'">View</button>'+(isDoc()?'<button class="btn" data-fa="'+f.id+'">'+(f.aiAt?"AI read again":"Read with AI")+'</button>':"")+esc(f.name)+' · <small>'+tm(f.at)+' · '+esc(f.by)+'</small></div>').join("")+'</div>';
+ box.innerHTML='<h3>Report files (photos and PDFs) <small>'+files.length+'</small></h3><div class="pb"><div class="acts" style="justify-content:flex-start"><button class="btn p" id="up">Upload a report, X-ray or scan (photo, PDF or DICOM)</button><button class="btn" id="ctm">Open CT / MRI (series, PACS folder or video)</button></div>'+files.map(f=>'<div style="display:flex;gap:10px;align-items:center"><button class="btn" data-fv="'+f.id+'">View</button>'+(isDoc()?'<button class="btn" data-fa="'+f.id+'">'+(f.aiAt?"AI read again":"Read with AI")+'</button>':"")+esc(f.name)+' · <small>'+tm(f.at)+' · '+esc(f.by)+'</small></div>').join("")+'</div>';
  $("#pane").appendChild(box);$$("[data-fv]",box).forEach(b=>b.onclick=()=>viewFile(b.dataset.fv));
  $$("[data-fa]",box).forEach(b=>b.onclick=()=>aiReadReport(b.dataset.fa,b));
+ $("#ctm",box).onclick=()=>openSeries();
  $("#up",box).onclick=async()=>{if(await uploadFor({patientId:p.id,visitId:C.visit.id}))chart(C.visit.id,true)}};
 // ---------- DICOM (from PACS) to an image the AI can read: uncompressed DICOM, first frame, window/level applied ----------
 function dicomToJpeg(buf){const dv=new DataView(buf),N=buf.byteLength;let p=0,little=true,explicit=true,ts="",swapped=false;const T={};let pix=-1,plen=0;
@@ -4687,6 +4741,121 @@ async function labPanel(box){let L;try{L=await api("/api/hmis/labvalues",{visitI
    $$("[data-pdx]",box).forEach(x=>x.onclick=()=>useProvisional(x.dataset.pdx))}catch(e){toast(e.message)}
   b.disabled=false;b.textContent="Interpret with AI"})}
 async function useProvisional(dx){const w=Object.assign({},C.visit.work||{},{provisional:dx});try{await api("/api/doctor/visit/save",{id:C.visit.id,patch:{work:w}});C.visit.work=w;if(typeof AIS!=="undefined"&&AIS&&AIS.vid===C.visit.id)AIS.dx=dx;toast("Provisional diagnosis: "+dx)}catch(e){toast(e.message)}}
+// ---------- CT / MRI series viewer: many DICOM files, a PACS folder, multi-frame DICOM or a scan video; AI reads sampled slices ----------
+function dcmRead(buf){const dv=new DataView(buf),N=buf.byteLength;let p=0,little=true,explicit=true,ts="",sw=false;const T={};let pix=-1,plen=0;
+ const str=(o,l)=>{let s="";for(let i=0;i<l&&o+i<N;i++){const c=dv.getUint8(o+i);if(c)s+=String.fromCharCode(c)}return s.trim()};
+ if(N>132&&str(128,4)==="DICM")p=132;
+ const LONG=["OB","OW","OF","SQ","UT","UN","OD","OL","UC","UR","OV","SV","UV"];
+ const K={0x00280010:"rows",0x00280011:"cols",0x00280100:"bits",0x00280103:"signed",0x00280004:"photo",0x00281050:"wc",0x00281051:"ww",0x00281052:"ri",0x00281053:"rs",0x00080060:"modality",0x00180015:"bodyPart",0x00081030:"study",0x0008103E:"series",0x00080020:"date",0x00280002:"spp",0x00280008:"frames",0x00200013:"inst",0x00200032:"pos",0x00201041:"sloc",0x0020000E:"suid",0x00180050:"thick",0x00200037:"orient"};
+ const NUM=["rows","cols","bits","signed","spp"];
+ while(p+8<=N){let g=dv.getUint16(p,little);
+  if(g!==2&&!sw){sw=true;if(ts==="1.2.840.10008.1.2")explicit=false;if(ts==="1.2.840.10008.1.2.2")little=false;g=dv.getUint16(p,little)}
+  const e=dv.getUint16(p+2,little),tag=((g<<16)|e)>>>0,vs=String.fromCharCode(dv.getUint8(p+4),dv.getUint8(p+5));let vr="",len,h;
+  if((g===2||explicit)&&/^[A-Z]{2}$/.test(vs)){vr=vs;if(LONG.includes(vr)){len=dv.getUint32(p+8,little);h=12}else{len=dv.getUint16(p+6,little);h=8}}else{len=dv.getUint32(p+4,little);h=8}
+  const v=p+h;if(tag===0x7FE00010){pix=v;plen=len;break}
+  if(len===0xFFFFFFFF){let q=v;while(q+8<=N){if(dv.getUint16(q,little)===0xFFFE&&dv.getUint16(q+2,little)===0xE0DD){q+=8;break}q+=2}p=q;continue}
+  if(tag===0x00020010)ts=str(v,len);const k=K[tag];if(k)T[k]=NUM.includes(k)&&len>=2?dv.getUint16(v,little):str(v,len);p=v+len}
+ if(/^1\\.2\\.840\\.10008\\.1\\.2\\.(4|5)/.test(ts)||plen===0xFFFFFFFF)throw new Error("compressed");
+ if(pix<0||!T.rows||!T.cols)throw new Error("noimage");
+ const R=T.rows,Cc=T.cols,bits=T.bits||16,n=R*Cc,nf=Math.max(1,parseInt(T.frames)||1),rs=parseFloat(T.rs)||1,ri=parseFloat(T.ri)||0,BS=String.fromCharCode(92);
+ const sc=Math.min(1,512/Math.max(R,Cc)),W=Math.max(1,Math.round(Cc*sc)),H=Math.max(1,Math.round(R*sc)),frames=[];
+ if((T.spp||1)!==1)throw new Error("colour");
+ for(let f=0;f<Math.min(nf,600);f++){const base=pix+f*n*(bits===8?1:2),a=new Int16Array(W*H);
+  for(let y=0;y<H;y++){const sy=Math.min(R-1,Math.floor(y/sc));for(let x=0;x<W;x++){const sx=Math.min(Cc-1,Math.floor(x/sc)),i=sy*Cc+sx;
+   const raw=bits===8?dv.getUint8(base+i):(T.signed?dv.getInt16(base+2*i,little):dv.getUint16(base+2*i,little));let val=raw*rs+ri;a[y*W+x]=val>32767?32767:val<-32768?-32768:val}}
+  frames.push(a)}
+ const pos=String(T.pos||"").split(BS).map(Number),first=x=>parseFloat(String(x||"").split(BS)[0]);
+ return {W,H,frames,meta:{modality:T.modality||"",bodyPart:T.bodyPart||"",study:T.study||"",series:T.series||"",date:T.date||"",suid:T.suid||"",thick:T.thick||"",orient:T.orient||""},
+  z:isFinite(pos[2])?pos[2]:parseFloat(T.sloc),inst:parseInt(T.inst)||0,wc:first(T.wc),ww:first(T.ww),inv:T.photo==="MONOCHROME1"}}
+const CTW={"Brain":[40,80],"Subdural":[75,215],"Stroke":[32,8],"Lung":[-600,1500],"Mediastinum":[40,400],"Abdomen":[50,350],"Liver":[60,160],"Bone":[400,1800]};
+let SER=null;
+async function openSeries(){
+ const m=document.createElement("div");m.className="modal";m.innerHTML='<div style="max-width:560px"><h3 style="margin-top:0">Open a CT or MRI</h3><p style="color:var(--muted);font-size:13.5px">The study stays on this device; only the slices you send to the AI are uploaded.</p><div class="acts" style="flex-direction:column;align-items:stretch;gap:8px"><button class="btn p" id="sf">DICOM files (select many, or one multi-frame file)</button><button class="btn" id="sd">A whole folder exported from the PACS</button><button class="btn" id="sv">A video of the scan (MP4 / WebM)</button><button class="btn" id="si">Several images (JPG / PNG slices)</button><button class="btn" id="sc">Cancel</button></div><div id="sp" style="margin-top:8px;color:var(--muted)"></div></div>';
+ document.body.appendChild(m);$("#sc",m).onclick=()=>m.remove();
+ const pick=(acc,dir,multi)=>new Promise(res=>{const i=document.createElement("input");i.type="file";i.multiple=multi!==false;if(acc)i.accept=acc;if(dir)i.webkitdirectory=true;i.onchange=()=>res([...i.files]);i.click()});
+ const prog=t=>{$("#sp",m).textContent=t};
+ const go=async(files,kind)=>{if(!files.length)return;try{const s=kind==="video"?await seriesFromVideo(files[0],prog):kind==="img"?await seriesFromImages(files,prog):await seriesFromDicom(files,prog);m.remove();SER=s;drawSeries()}catch(e){prog("");toast(e.message)}};
+ $("#sf",m).onclick=async()=>go(await pick(".dcm,.dicom,application/dicom,*/*"),"dcm");$("#sd",m).onclick=async()=>go(await pick("",true),"dcm");
+ $("#sv",m).onclick=async()=>go(await pick("video/*",false,false),"video");$("#si",m).onclick=async()=>go(await pick("image/*"),"img")}
+async function seriesFromDicom(files,prog){const groups={};let bad=0,comp=0,col=0;
+ files=files.filter(f=>!/\\.(txt|xml|html?|pdf|jpg|png|exe|inf|ini|json)$/i.test(f.name)&&!/DICOMDIR$/i.test(f.name)).slice(0,1500);
+ for(let i=0;i<files.length;i++){if(i%10===0){prog("Reading "+(i+1)+" of "+files.length+"…");await new Promise(r=>setTimeout(r))}
+  try{const d=dcmRead(await files[i].arrayBuffer());const k=d.meta.suid||"one";(groups[k]=groups[k]||[]).push(d)}catch(e){e.message==="compressed"?comp++:e.message==="colour"?col++:bad++}}
+ const list=Object.values(groups);if(!list.length)throw new Error(comp?"These DICOM files are compressed (JPEG / JPEG 2000). Export the series from the PACS as uncompressed DICOM, or as a video or images.":"No readable DICOM images found.");
+ const series=list.map(g=>{g.sort((a,b)=>isFinite(a.z)&&isFinite(b.z)?a.z-b.z:a.inst-b.inst);const sl=[];g.forEach(d=>d.frames.forEach((f,i)=>sl.push({px:f,W:d.W,H:d.H,z:d.frames.length>1?null:d.z,inst:d.inst,wc:d.wc,ww:d.ww,inv:d.inv})));return {meta:g[0].meta,slices:sl}}).sort((a,b)=>b.slices.length-a.slices.length);
+ series.forEach(s=>{if(s.slices.length>400){const k=s.slices.length/400;s.slices=Array.from({length:400},(_,i)=>s.slices[Math.floor(i*k)])}});
+ const s={kind:"dicom",all:series,cur:0,i:0,marked:new Set(),skipped:bad+comp+col};pickSeries(s,0);return s}
+function pickSeries(s,k){s.cur=k;const se=s.all[k];s.meta=se.meta;s.slices=se.slices;s.i=Math.floor(se.slices.length/2);s.marked=new Set();
+ const ct=/CT/i.test(s.meta.modality),bp=(s.meta.bodyPart+" "+s.meta.study).toUpperCase();
+ s.win=ct?(/HEAD|BRAIN/.test(bp)?"Brain":/CHEST|THORAX|LUNG/.test(bp)?"Lung":/SPINE|BONE/.test(bp)?"Bone":"Abdomen"):"Auto";s.ct=ct}
+async function seriesFromVideo(file,prog){const v=document.createElement("video");v.muted=true;v.playsInline=true;v.src=URL.createObjectURL(file);
+ await new Promise((res,rej)=>{v.onloadedmetadata=res;v.onerror=()=>rej(new Error("This video can't be opened here. Try MP4 (H.264)."))});
+ const n=Math.min(120,Math.max(10,Math.round(v.duration*8))),sc=Math.min(1,768/Math.max(v.videoWidth,v.videoHeight)),W=Math.round(v.videoWidth*sc),H=Math.round(v.videoHeight*sc),sl=[];
+ const c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d");
+ for(let i=0;i<n;i++){prog("Taking frame "+(i+1)+" of "+n+"…");v.currentTime=Math.min(v.duration-0.05,(i+0.5)*v.duration/n);await new Promise(r=>{v.onseeked=r});x.drawImage(v,0,0,W,H);sl.push({img:x.getImageData(0,0,W,H),W,H,t:v.currentTime})}
+ URL.revokeObjectURL(v.src);return {kind:"rgb",meta:{modality:"Video",bodyPart:"",study:file.name,series:"",date:""},slices:sl,i:Math.floor(n/2),marked:new Set(),win:"As recorded",all:null}}
+async function seriesFromImages(files,prog){files.sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));const sl=[];
+ for(let i=0;i<Math.min(files.length,400);i++){prog("Reading "+(i+1)+"…");const b=await createImageBitmap(files[i]);const sc=Math.min(1,768/Math.max(b.width,b.height)),W=Math.round(b.width*sc),H=Math.round(b.height*sc);const c=document.createElement("canvas");c.width=W;c.height=H;const x=c.getContext("2d");x.drawImage(b,0,0,W,H);sl.push({img:x.getImageData(0,0,W,H),W,H,name:files[i].name})}
+ return {kind:"rgb",meta:{modality:"Images",bodyPart:"",study:files[0].name,series:"",date:""},slices:sl,i:Math.floor(sl.length/2),marked:new Set(),win:"As recorded",all:null}}
+function sliceImage(s,k,win){const sl=s.slices[k];if(sl.img)return sl.img;const W=sl.W,H=sl.H,o=new ImageData(W,H),d=o.data,a=sl.px;let wc,ww;
+ const w=win||s.win;if(CTW[w]){[wc,ww]=CTW[w]}else if(w==="Auto"&&!(sl.ww>0)){const smp=[];for(let i=0;i<a.length;i+=37)smp.push(a[i]);smp.sort((x,y)=>x-y);const lo=smp[Math.floor(smp.length*.01)],hi=smp[Math.floor(smp.length*.995)];wc=(lo+hi)/2;ww=Math.max(1,hi-lo)}else{wc=sl.wc;ww=sl.ww}
+ const lo=wc-ww/2;for(let i=0;i<a.length;i++){let y=((a[i]-lo)/ww*255)|0;y=y<0?0:y>255?255:y;if(sl.inv)y=255-y;d[4*i]=d[4*i+1]=d[4*i+2]=y;d[4*i+3]=255}return o}
+const sliceLabel=(s,k)=>{const sl=s.slices[k];return (k+1)+"/"+s.slices.length+(sl.z!=null&&isFinite(sl.z)?" · z "+(+sl.z).toFixed(1)+" mm":"")+(sl.t!=null?" · "+sl.t.toFixed(1)+" s":"")};
+function drawSeries(){const s=SER;let m=$("#serm");if(!m){m=document.createElement("div");m.className="modal";m.id="serm";document.body.appendChild(m)}
+ const wins=s.kind==="dicom"?(s.ct?Object.keys(CTW).concat(["Auto"]):["Auto","Stored"]):[];
+ m.innerHTML='<div style="max-width:980px;width:100%"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><h3 style="margin:0;flex:1">'+esc([s.meta.modality,s.meta.bodyPart,s.meta.study||s.meta.series].filter(Boolean).join(" · ")||"Scan")+'</h3>'+
+  (s.all&&s.all.length>1?'<select id="sser">'+s.all.map((x,i)=>'<option value="'+i+'"'+(i===s.cur?" selected":"")+'>'+esc((x.meta.series||"Series "+(i+1))+" ("+x.slices.length+")")+'</option>').join("")+'</select>':"")+
+  (wins.length?'<select id="swin">'+wins.map(w=>'<option'+(w===s.win?" selected":"")+'>'+w+'</option>').join("")+'</select>':"")+'<button class="btn" id="sx">Close</button></div>'+
+  '<div style="background:#000;display:flex;justify-content:center;margin:10px 0;border-radius:8px"><canvas id="scv" style="max-width:100%;max-height:62vh;touch-action:none"></canvas></div>'+
+  '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn" id="spl">▶ Play</button><input type="range" id="srg" min="0" max="'+(s.slices.length-1)+'" value="'+s.i+'" style="flex:1;min-width:200px"><span id="slb" style="min-width:150px;font-size:13px"></span><button class="btn" id="smk"></button></div>'+
+  '<div style="margin-top:8px;font-size:13px;color:var(--muted)">'+s.slices.length+' slices'+(s.skipped?' · '+s.skipped+' file(s) skipped':"")+' · scroll with the slider, mouse wheel or arrow keys · marked: <b id="snm">'+s.marked.size+'</b></div>'+
+  (isDoc()?'<div class="acts"><span style="flex:1;font-size:12.5px;color:var(--muted)">AI reads your marked slices, or 16 evenly spaced slices if none are marked.</span><button class="btn p" id="sai">Read with AI</button></div>':"")+'</div>';
+ const cv=$("#scv",m),ctx=cv.getContext("2d");let timer=null;
+ const show=()=>{const sl=s.slices[s.i];cv.width=sl.W;cv.height=sl.H;ctx.putImageData(sliceImage(s,s.i),0,0);$("#slb",m).textContent=sliceLabel(s,s.i);$("#srg",m).value=s.i;const mk=s.marked.has(s.i);$("#smk",m).textContent=mk?"★ Marked":"☆ Mark key slice";$("#smk",m).className="btn"+(mk?" p":"")};
+ const step=d=>{s.i=Math.max(0,Math.min(s.slices.length-1,s.i+d));show()};
+ $("#srg",m).oninput=e=>{s.i=+e.target.value;show()};cv.onwheel=e=>{e.preventDefault();step(e.deltaY>0?1:-1)};
+ let ty=null;cv.ontouchstart=e=>{ty=e.touches[0].clientY};cv.ontouchmove=e=>{const y=e.touches[0].clientY;if(Math.abs(y-ty)>8){step(y>ty?1:-1);ty=y}e.preventDefault()};
+ m.onkeydown=e=>{if(e.key==="ArrowDown"||e.key==="ArrowRight")step(1);if(e.key==="ArrowUp"||e.key==="ArrowLeft")step(-1)};m.tabIndex=0;m.focus();
+ $("#spl",m).onclick=()=>{if(timer){clearInterval(timer);timer=null;$("#spl",m).textContent="▶ Play"}else{timer=setInterval(()=>{s.i=(s.i+1)%s.slices.length;show()},90);$("#spl",m).textContent="❚❚ Pause"}};
+ $("#smk",m).onclick=()=>{s.marked.has(s.i)?s.marked.delete(s.i):s.marked.add(s.i);$("#snm",m).textContent=s.marked.size;show()};
+ $("#sx",m).onclick=()=>{clearInterval(timer);m.remove()};
+ $("#swin",m)&&($("#swin",m).onchange=e=>{s.win=e.target.value==="Stored"?"":e.target.value;show()});
+ $("#sser",m)&&($("#sser",m).onchange=e=>{clearInterval(timer);pickSeries(s,+e.target.value);drawSeries()});
+ $("#sai",m)&&($("#sai",m).onclick=()=>{clearInterval(timer);readSeriesAI(s,$("#sai",m))});
+ show()}
+function montage(s,idx,win){const cols=4,rows=Math.ceil(idx.length/cols),T=448,c=document.createElement("canvas");c.width=cols*T;c.height=rows*T;const x=c.getContext("2d");x.fillStyle="#000";x.fillRect(0,0,c.width,c.height);
+ const tmp=document.createElement("canvas");idx.forEach((k,j)=>{const sl=s.slices[k];tmp.width=sl.W;tmp.height=sl.H;tmp.getContext("2d").putImageData(sliceImage(s,k,win),0,0);const sc=Math.min(T/sl.W,T/sl.H),w=sl.W*sc,h=sl.H*sc,ox=(j%cols)*T+(T-w)/2,oy=Math.floor(j/cols)*T+(T-h)/2;x.drawImage(tmp,ox,oy,w,h);
+  const lb="#"+(j+1)+"  "+sliceLabel(s,k),tx=(j%cols)*T,ty=Math.floor(j/cols)*T;x.font="bold 18px system-ui,sans-serif";x.fillStyle="rgba(0,0,0,.75)";x.fillRect(tx,ty,Math.min(T,x.measureText(lb).width+12),28);x.fillStyle="#ffeb3b";x.fillText(lb,tx+6,ty+20)});
+ return c.toDataURL("image/jpeg",.85).split(",")[1]}
+async function readSeriesAI(s,btn){const n=s.slices.length;let idx=[...s.marked].sort((a,b)=>a-b);
+ if(!idx.length){const k=Math.min(16,n);idx=Array.from({length:k},(_,i)=>Math.round((i+0.5)*n/k-0.5))}
+ idx=idx.slice(0,16);const wins=s.kind==="dicom"&&s.ct&&/Lung|Mediastinum/.test(s.win)?["Lung","Mediastinum"]:[s.kind==="dicom"?s.win:""];
+ btn.disabled=true;btn.textContent="Preparing slices…";const p=C.patient||C.visit.patient||{},ids=[];
+ try{for(const w of wins){const data=montage(s,idx,w);const nm=[s.meta.modality,s.meta.bodyPart,s.meta.study].filter(Boolean).join(" ")+" · "+idx.length+" slices"+(w?" · "+w+" window":"");
+   ids.push((await api("/api/files/upload",{name:nm,type:"image/jpeg",data,patientId:p.id,visitId:C.visit.id,dicom:Object.assign({},{modality:s.meta.modality,bodyPart:s.meta.bodyPart,study:s.meta.study,series:s.meta.series,date:s.meta.date,size:idx.length+" of "+n+" slices"})})).id)}
+  btn.textContent="AI is reading…";
+  const ctx=typeof aiCase==="function"?aiCase(false):"";const g=await guardIn(ctx);
+  const r=await api("/api/ai/series",{fileIds:ids,context:g.text,series:{modality:s.meta.modality,bodyPart:s.meta.bodyPart,study:s.meta.study,series:s.meta.series,total:n,sent:idx.length,thickness:s.meta.thick||"",windows:wins.filter(Boolean).join(", "),labels:idx.map(k=>sliceLabel(s,k)).join("; "),marked:s.marked.size>0,video:s.kind!=="dicom"}});
+  renderRead(guardOut(r.read||{},g),"series")}catch(e){toast(e.message)}
+ btn.disabled=false;btn.textContent="Read with AI"}
+
+function renderRead(j,kind){const fl=(f)=>f==="critical"||f==="high"||f==="low"||f==="abnormal",lk={high:"red",moderate:"amb",low:"gry"},img=kind==="series"||j.imageType==="image";
+ const rows=(j.findings||[]).map(f=>'<tr><td>'+esc(f.test)+'</td><td style="'+(fl(f.flag)?"color:var(--red);font-weight:700":"")+'">'+esc(f.value)+' '+esc(f.unit||"")+'</td><td>'+esc(f.range||"")+'</td><td>'+(f.flag?'<span class="pill '+(FLC[f.flag]||"gry")+'">'+esc(f.flag)+'</span>':"")+'</td></tr>').join("");
+ modal('<div class="rep"><h2>AI reading '+(kind==="series"?"of the CT / MRI series":img?"of the image":"of the report")+'</h2><p><small>'+(img?"An AI reading of images is not a radiologist's report. Confirm with the radiologist and the full study.":"Check every value against the original report before using it.")+'</small></p><p><b>'+esc(j.reportType||"Report")+'</b> '+esc(j.reportDate||"")+(j.patientNameOnReport?' · name on report: '+esc(j.patientNameOnReport):"")+(j.confidence?' · confidence: <b>'+esc(j.confidence)+'</b>':"")+'</p>'+
+  (rows?'<table><thead><tr><th>Test</th><th>Value</th><th>Normal</th><th>Flag</th></tr></thead><tbody>'+rows+'</tbody></table>':"")+
+  (j.imagingFindings?'<h4>Findings</h4><div style="white-space:pre-wrap">'+esc(j.imagingFindings)+'</div>':"")+
+  ((j.normalComparison||[]).length?'<h4>Compared with normal</h4><table><thead><tr><th>Structure</th><th>This patient</th><th>Normal</th><th></th></tr></thead><tbody>'+j.normalComparison.map(x=>'<tr><td>'+esc(x.structure)+(x.slices?'<br><small>slices '+esc(x.slices)+'</small>':"")+'</td><td>'+esc(x.finding)+'</td><td><small>'+esc(x.normal)+'</small></td><td><span class="pill '+(x.status==="abnormal"?"red":"grn")+'">'+esc(x.status)+'</span></td></tr>').join("")+'</tbody></table>':"")+
+  (j.impression?'<h4>Impression</h4><div>'+esc(j.impression)+'</div>':"")+
+  ((j.critical||[]).filter(Boolean).length?'<h4 style="color:var(--red)">Critical</h4><ul>'+j.critical.filter(Boolean).map(x=>'<li>'+esc(x)+'</li>').join("")+'</ul>':"")+
+  ((j.differentials||[]).length?'<h4>Differential diagnosis</h4>'+j.differentials.map((d,i)=>'<div style="margin:4px 0"><span class="pill '+(lk[d.likelihood]||"")+'">'+esc(d.likelihood||"")+'</span> <b>'+(i+1)+'. '+esc(d.diagnosis)+'</b> <small>'+esc(d.basis||"")+'</small></div>').join(""):"")+
+  (j.suggestedDiagnosis?'<h4>Suggested diagnosis</h4><div><b>'+esc(j.suggestedDiagnosis)+'</b> '+(isDoc()?'<button class="btn" id="rdx">Use as provisional</button>':"")+'</div>':"")+
+  ((j.furtherTests||[]).length?'<h4>Further tests</h4><ul>'+j.furtherTests.map(t=>'<li><b>'+esc(t.name)+'</b> · '+esc(t.reason||"")+'</li>').join("")+'</ul>':"")+
+  (j.limitations?'<p><small><b>Limits:</b> '+esc(j.limitations)+'</small></p>':"")+(j.unreadable?'<p style="color:var(--red)">Not readable: '+esc(j.unreadable)+'</p>':"")+'</div>');
+ const d=document.getElementById("rdx");if(d)d.onclick=()=>useProvisional(j.suggestedDiagnosis)}
+aiReadReport=async function(id,btn){const v=C.visit||{},cs=v.caseSheet||{};btn.disabled=true;btn.textContent="Reading…";
+ const ctx=typeof aiCase==="function"?aiCase(false):[(v.patient?.age||"")+" y "+(v.patient?.sex||""),(cs.chiefComplaints||[]).map(c=>c.complaint+" "+(c.duration||"")).join("; "),cs.hpi||""].filter(Boolean).join("\\n");
+ try{const g=await guardIn(ctx);const r=await api("/api/ai/report",{fileId:id,context:g.text});renderRead(guardOut(r.read||{},g),"file");btn.textContent="AI read again"}catch(e){toast(e.message);btn.textContent="Read with AI"}btn.disabled=false};
+
 const _paneResults2=paneResults;
 paneResults=async function(){await _paneResults2();const box=document.createElement("div");box.className="panel";box.style.marginTop="12px";const g=$("#pane .grid2");if(g)g.after(box);else $("#pane").appendChild(box);labPanel(box)};
 
