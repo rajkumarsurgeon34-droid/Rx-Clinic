@@ -873,6 +873,9 @@ const REF_RANGES = [
   ["folate", "Folate", "folate,folic acid,serum folate", "ng/mL", [3, 17], null, null, null, "Iron and vitamins"],
   ["amylase", "Amylase", "amylase,serum amylase", "U/L", [28, 100], null, null, null, "Pancreas"],
   ["lipase", "Lipase", "lipase,serum lipase", "U/L", [13, 60], null, null, null, "Pancreas"],
+  ["aso", "ASO titre", "aso,aso titre,antistreptolysin o", "IU/mL", [0, 200], null, null, null, "Serology"],
+  ["rf", "RA factor", "ra factor,rf,rheumatoid factor,ra test", "IU/mL", [0, 20], null, null, null, "Serology"],
+  ["mantoux", "Mantoux (induration)", "mantoux,tuberculin test,tst,ppd", "mm", [0, 9], null, null, null, "Microbiology"],
   ["psa", "PSA (total)", "psa,total psa,prostate specific antigen", "ng/mL", [0, 4], null, null, null, "Tumour markers"],
   ["ph", "Blood pH (ABG)", "ph,arterial ph,abg ph", "", [7.35, 7.45], null, 7.2, 7.6, "Blood gas"],
   ["pco2", "pCO2", "pco2,paco2", "mmHg", [35, 45], null, 20, 70, "Blood gas"],
@@ -882,6 +885,52 @@ const REF_RANGES = [
   ["urbc", "Urine RBCs", "urine rbc,rbc urine,red cells urine,urine red blood cells", "/HPF", [0, 2], null, null, null, "Urine"],
   ["uacr", "Urine albumin/creatinine ratio", "uacr,acr,urine acr,albumin creatinine ratio,microalbumin", "mg/g", [0, 30], null, null, null, "Urine"],
 ];
+// Qualitative tests (microbiology, serology, urine, stool): [id, name, aliases, normal result, group]
+const QUAL_TESTS = [
+  ["hiv", "HIV 1 & 2", "hiv,hiv 1 and 2,hiv 1 & 2,hiv i & ii,anti hiv,hiv elisa,hiv card", "Non-reactive", "Serology"],
+  ["hbsag", "HBsAg", "hbsag,hepatitis b surface antigen,australia antigen", "Non-reactive", "Serology"],
+  ["hcv", "Anti-HCV", "hcv,anti hcv,anti-hcv,hepatitis c", "Non-reactive", "Serology"],
+  ["vdrl", "VDRL / RPR", "vdrl,rpr,syphilis", "Non-reactive", "Serology"],
+  ["ns1", "Dengue NS1 antigen", "ns1,dengue ns1,ns1 antigen,dengue ns1 antigen", "Negative", "Serology"],
+  ["dengm", "Dengue IgM", "dengue igm,igm dengue", "Negative", "Serology"],
+  ["dengg", "Dengue IgG", "dengue igg,igg dengue", "Negative", "Serology"],
+  ["mp", "Malaria parasite / antigen", "malaria,mp,malarial parasite,smear for mp,malaria antigen,malaria card,pf/pv,rapid malaria test,qbc", "Not seen / negative", "Microbiology"],
+  ["typhidot", "Typhidot", "typhidot,typhoid igm,salmonella igm", "Negative", "Serology"],
+  ["widal", "Widal", "widal,widal test", "Titres below 1:80 (1:160 or more is significant in India)", "Serology"],
+  ["lepto", "Leptospira IgM", "leptospira,leptospira igm,lepto igm", "Negative", "Serology"],
+  ["scrub", "Scrub typhus IgM", "scrub typhus,scrub typhus igm,orientia", "Negative", "Serology"],
+  ["crpq", "CRP (qualitative)", "crp qualitative,crp latex", "Negative", "Serology"],
+  ["upt", "Urine pregnancy test", "upt,urine pregnancy test,pregnancy test,urine hcg", "Negative (positive in pregnancy)", "Urine"],
+  ["afb", "Sputum AFB", "afb,sputum afb,zn stain,acid fast bacilli,sputum for afb", "No AFB seen", "Microbiology"],
+  ["cbnaat", "CBNAAT / GeneXpert MTB", "cbnaat,genexpert,gene xpert,truenat,mtb rif", "MTB not detected", "Microbiology"],
+  ["gram", "Gram stain", "gram stain,gram's stain", "No organisms seen", "Microbiology"],
+  ["culture", "Culture and sensitivity", "culture,culture and sensitivity,c/s,c&s,blood culture,urine culture,pus culture,sputum culture,stool culture,wound culture", "No growth", "Microbiology"],
+  ["koh", "KOH mount", "koh,koh mount,fungal smear", "No fungal elements", "Microbiology"],
+  ["usugar", "Urine sugar", "urine sugar,urine glucose,sugar urine,glucose urine", "Nil", "Urine"],
+  ["uprot", "Urine albumin / protein", "urine albumin,urine protein,albumin urine,protein urine", "Nil", "Urine"],
+  ["uket", "Urine ketones", "ketones,urine ketones,ketone bodies,acetone", "Nil", "Urine"],
+  ["ubile", "Urine bile salts / pigments", "bile salts,bile pigments,urine bilirubin,urobilinogen", "Absent (urobilinogen normal)", "Urine"],
+  ["unit", "Urine nitrite", "nitrite,urine nitrite", "Negative", "Urine"],
+  ["fob", "Stool occult blood", "occult blood,stool occult blood,fobt,stool for occult blood", "Negative", "Stool"],
+  ["ova", "Stool ova and cysts", "ova,cyst,ova and cysts,stool ova,stool routine,stool microscopy", "Not seen", "Stool"],
+];
+const QUAL_BY = (() => { const m = new Map(); for (const q of QUAL_TESTS) for (const a of [q[1], ...q[2].split(",")]) m.set(String(a).toLowerCase().replace(/[^a-z0-9%+/-]/g, ""), q); return m; })();
+const DEPT = { "Blood count": "Haematology", "Clotting": "Haematology", "Serology": "Serology", "Microbiology": "Microbiology", "Urine": "Clinical pathology", "Stool": "Clinical pathology" };
+const deptOf = (g) => DEPT[g] || "Biochemistry";
+/** Positive / negative tests: flags "positive" unless the result clearly says negative, non-reactive, no growth, not seen, nil. */
+function compareQual(name, value) {
+  const q = QUAL_BY.get(String(name).toLowerCase().replace(/\(.*?\)/g, "").replace(/[^a-z0-9%+/-]/g, ""));
+  if (!q) return null;
+  const v = String(value || "").trim(), t = v.toLowerCase();
+  let flag = "normal";
+  if (q[0] === "widal") { const tit = [...t.matchAll(/1\s*:\s*(\d+)/g)].map((m) => +m[1]); flag = tit.some((x) => x >= 160) ? "positive" : tit.some((x) => x >= 80) ? "borderline" : "normal"; }
+  else if (/\bmtb detected|\bgrowth of\b|\bisolated\b|\bpositive for\b|\b(pf|pv|falciparum|vivax) (seen|positive|detected)/.test(t)) flag = "positive";
+  else if (/\b(non[- ]?reactive|not detected|negative|absent|nil|no growth|not seen|no afb|no organisms|sterile|not isolated)\b/.test(t)) flag = "normal";
+  else if (/\b(positive|reactive|detected|present|seen|isolated|growth|trace|\+|pf|pv|falciparum|vivax|rif resistance)\b|\d\+/.test(t) || /[+]/.test(t)) flag = "positive";
+  else flag = "";
+  return { test: name, name: q[1], value: v, unit: "", ref: q[0], normal: q[3], flag, group: q[4], dept: deptOf(q[4]), qual: true };
+}
+
 const REF_BY = (() => { const m = new Map(); for (const r of REF_RANGES) for (const a of [r[1], ...r[2].split(",")]) m.set(a.toLowerCase().replace(/[^a-z0-9%+/-]/g, ""), r); return m; })();
 const refKey = (s) => String(s || "").toLowerCase().replace(/\(.*?\)/g, "").replace(/[^a-z0-9%+/-]/g, "");
 function findRef(name) { return REF_BY.get(refKey(name)) || REF_BY.get(refKey(String(name).split(/[:,(]/)[0])) || null; }
@@ -900,7 +949,7 @@ function compareLab(name, rawValue, rawUnit, sex) {
   if (r[0] === "tlc" || r[0] === "anc" || r[0] === "aec") { if (v < 200) v = v * 1000; }
   if (r[0] === "plt") { if (v < 10) v = v * 100000; else if (v < 2000) v = v * 1000; }
   const rg = refRange(r, sex);
-  out.ref = r[0]; out.name = r[1]; out.group = r[8]; out.std = v; out.stdUnit = r[3]; out.normal = rangeText(rg, r[3]);
+  out.ref = r[0]; out.name = r[1]; out.group = r[8]; out.dept = deptOf(r[8]); out.std = v; out.stdUnit = r[3]; out.normal = rangeText(rg, r[3]);
   out.flag = (r[6] !== null && v < r[6]) || (r[7] !== null && v > r[7]) ? "critical" : rg[0] !== null && v < rg[0] ? "low" : rg[1] !== null && v > rg[1] ? "high" : "normal";
   return out;
 }
@@ -910,6 +959,8 @@ function parseLabText(text) {
   for (const line of String(text || "").split(/\n|;|\|/)) {
     const re = /([A-Za-z][A-Za-z0-9 .\/%+()-]{0,40}?)\s*[:=]?\s*(-?\d[\d,]*(?:\.\d+)?)\s*([a-zA-Zµ%\/][a-zA-Zµ0-9%\/.²³-]{0,14})?/g;
     let m;
+    const qm = line.match(/^\s*([A-Za-z][A-Za-z0-9 .\/&'()-]{1,40}?)\s*[:=-]\s*(.+)$/);
+    if (qm && QUAL_BY.has(String(qm[1]).toLowerCase().replace(/\(.*?\)/g, "").replace(/[^a-z0-9%+/-]/g, ""))) { out.push({ test: qm[1].trim(), value: qm[2].trim(), unit: "", qual: true }); continue; }
     while ((m = re.exec(line))) { const name = m[1].trim(); if (findRef(name)) out.push({ test: name, value: m[2], unit: m[3] || "" }); }
   }
   return out;
@@ -2598,7 +2649,8 @@ async function handle(request, env) {
     case "/api/refranges": {
       await requireUser(env, body.session, STAFF_ROLES);
       return json({ ranges: REF_RANGES.map((r) => ({ id: r[0], name: r[1], aliases: r[2], unit: r[3], male: rangeText(r[4], ""), female: rangeText(r[5] || r[4], ""),
-        critical: [r[6] !== null ? "< " + r[6] : "", r[7] !== null ? "> " + r[7] : ""].filter(Boolean).join(" or "), group: r[8] })), imaging: IMAGING_NORMALS });
+        critical: [r[6] !== null ? "< " + r[6] : "", r[7] !== null ? "> " + r[7] : ""].filter(Boolean).join(" or "), group: r[8] }))
+        .concat(QUAL_TESTS.map((q) => ({ id: q[0], name: q[1], aliases: q[2], unit: "", male: q[3], female: q[3], critical: "", group: q[4] }))), imaging: IMAGING_NORMALS });
     }
 
     case "/api/hmis/labvalues": {
@@ -2612,28 +2664,37 @@ async function handle(request, env) {
       }
       const sex = v.patient?.sex || "", rows = [];
       const orders = await listDocs(env, "orders", "json_extract(data, '$.visitId') = ?", [String(body.visitId)]);
-      for (const o of orders) if (o.status === "reported" && o.result)
-        for (const x of parseLabText(o.result)) rows.push(Object.assign(compareLab(x.test, x.value, x.unit, sex), { source: "Lab · " + o.test, at: o.reportedAt || o.orderedAt || 0 }));
+      const reports = [];
+      const cmp = (x, sex) => (x.qual ? compareQual(x.test, x.value) : null) || compareLab(x.test, x.value, x.unit, sex);
+      for (const o of orders) if (o.status === "reported" && (o.result || o.impression)) {
+        const kind = o.modality && !/^lab$/i.test(o.modality) ? "Radiology" : /histopath|biopsy|hpe|fnac|cytology|pap smear|frozen section|bone marrow|peripheral smear|smear study/i.test(o.test) ? "Pathology" : /culture|gram|afb|cbnaat|genexpert|koh|sensitivity/i.test(o.test) ? "Microbiology" : "";
+        if (kind) reports.push({ dept: kind, test: o.test, text: [o.result, o.impression && "Impression: " + o.impression].filter(Boolean).join("\n").slice(0, 3000), at: o.reportedAt || o.orderedAt || 0 });
+        if (kind !== "Radiology" && kind !== "Pathology") for (const x of parseLabText(o.result)) rows.push(Object.assign(cmp(x, sex), { source: "Lab · " + o.test, at: o.reportedAt || o.orderedAt || 0 }));
+        // a single-test order reported as just "Positive" / "No growth"
+        if (!kind || kind === "Microbiology") { const q = compareQual(o.test, o.result); if (q && !rows.some((r) => r.ref === q.ref && r.at === (o.reportedAt || 0))) rows.push(Object.assign(q, { source: "Lab · " + o.test, at: o.reportedAt || o.orderedAt || 0 })); }
+      }
       if (v.patient?.id) {
         const fr = (await D.prepare("SELECT json_extract(data, '$.name') AS name, json_extract(data, '$.at') AS at, json_extract(data, '$.aiRead') AS ai FROM docs WHERE coll = 'files' AND json_extract(data, '$.patientId') = ?").bind(v.patient.id).all()).results || [];
         for (const f of fr) {
           if (!f.ai || (f.at || 0) < Date.now() - 120 * 864e5) continue;
           let ai; try { ai = typeof f.ai === "string" ? JSON.parse(f.ai) : f.ai; } catch { continue; }
+          const rr = ai?.result || {};
+          if (rr.imageType === "image" || rr.imagingFindings || rr.normalComparison?.length) reports.push({ dept: "Radiology (AI reading)", test: rr.reportType || f.name || "Imaging", text: [rr.imagingFindings, rr.impression && "Impression: " + rr.impression, rr.suggestedDiagnosis && "Suggested: " + rr.suggestedDiagnosis].filter(Boolean).join("\n").slice(0, 2000), at: f.at || 0 });
           for (const x of ai?.result?.findings || []) {
             if (!x?.test || !/\d/.test(String(x.value || ""))) continue;
-            const c = compareLab(x.test, x.value, x.unit, sex);
+            const c = compareQual(x.test, x.value) || compareLab(x.test, x.value, x.unit, sex);
             if (!c.ref) { c.normal = x.range || ""; c.flag = x.flag && x.flag !== "normal" ? x.flag : x.flag || ""; c.reportRange = true; }
             rows.push(Object.assign(c, { source: "Report file · " + (f.name || "report"), at: f.at || 0 }));
           }
         }
       }
-      for (const x of v.labManual || []) rows.push(Object.assign(compareLab(x.test, x.value, x.unit, sex), { source: "Typed by doctor", at: x.at, manual: true }));
+      for (const x of v.labManual || []) rows.push(Object.assign(compareQual(x.test, x.value) || compareLab(x.test, x.value, x.unit, sex), { source: "Typed by doctor", at: x.at, manual: true }));
       // Keep the latest value of each test
       const latest = new Map();
       for (const r of rows.sort((a, b) => a.at - b.at)) latest.set(r.ref || refKey(r.test), r);
-      const rank = { critical: 0, high: 1, low: 1, abnormal: 1, normal: 2, "": 3 };
+      const rank = { critical: 0, positive: 1, high: 1, low: 1, abnormal: 1, borderline: 1, normal: 2, "": 3 };
       const list = [...latest.values()].sort((a, b) => (rank[a.flag] ?? 3) - (rank[b.flag] ?? 3) || String(a.group || "zz").localeCompare(String(b.group || "zz")));
-      return json({ sex, age: v.patient?.age || "", values: list, manual: v.labManual || [] });
+      return json({ sex, age: v.patient?.age || "", values: list, reports: reports.sort((a, b) => b.at - a.at).slice(0, 20), manual: v.labManual || [] });
     }
 
     case "/api/hmis/flags": {
@@ -4722,10 +4783,10 @@ async function showNormals(){const R=await refsLoad();const m=document.createEle
 const FLC={critical:"red",high:"amb",low:"amb",abnormal:"amb",normal:"grn"};
 async function labPanel(box){let L;try{L=await api("/api/hmis/labvalues",{visitId:C.visit.id})}catch(e){box.innerHTML='<h3>Lab values vs normal</h3><div class="empty">'+esc(e.message)+'</div>';return}
  const R=await refsLoad().catch(()=>({ranges:[]})),ab=L.values.filter(x=>x.flag&&x.flag!=="normal");
- box.innerHTML='<h3>Lab values vs normal <small>standard Indian adult ranges'+(L.sex?" · "+esc(L.sex):"")+(+L.age&&+L.age<18?" · <b style=\\'color:var(--amber)\\'>child: adult ranges may not apply</b>":"")+'</small></h3><div class="pb">'+
+ box.innerHTML='<h3>All results vs normal <small>haematology, biochemistry, serology, microbiology, clinical pathology · standard Indian adult ranges'+(L.sex?" · "+esc(L.sex):"")+(+L.age&&+L.age<18?" · <b style=\\'color:var(--amber)\\'>child: adult ranges may not apply</b>":"")+'</small></h3><div class="pb">'+
  '<div class="acts" style="justify-content:flex-start;margin-bottom:8px"><button class="btn" id="lnv">Normal values</button>'+(isDoc()&&L.values.length?'<button class="btn p" id="lai">Interpret with AI</button>':"")+'</div>'+
- (L.values.length?'<div style="overflow:auto"><table style="min-width:680px"><thead><tr><th>Test</th><th>Patient</th><th>Normal</th><th>Flag</th><th>From</th></tr></thead><tbody>'+L.values.map(x=>'<tr><td><b>'+esc(x.name||x.test)+'</b>'+(x.group?'<br><small>'+esc(x.group)+'</small>':"")+'</td><td style="'+(x.flag&&x.flag!=="normal"?"color:var(--red);font-weight:700":"")+'">'+esc(x.value)+' '+esc(x.unit||"")+(x.std!==undefined&&String(x.std)!==String(x.value).replace(/,/g,"")?'<br><small>= '+esc(x.std)+' '+esc(x.stdUnit)+'</small>':"")+'</td><td>'+esc(x.normal||"–")+(x.reportRange?' <small>(report)</small>':"")+'</td><td>'+(x.flag?'<span class="pill '+(FLC[x.flag]||"gry")+'">'+esc(x.flag)+'</span>':'<small>no range</small>')+'</td><td><small>'+esc(x.source)+'<br>'+tm(x.at)+'</small></td></tr>').join("")+'</tbody></table></div>':'<div class="empty">No lab values yet. They appear here from typed lab results, reports read with AI, or values you add below.</div>')+
- '<div class="fr" style="margin-top:10px"><label class="f">Add a value · test<input id="lt" list="refl" placeholder="e.g. Haemoglobin"></label><label class="f">Value<input id="lv" placeholder="e.g. 9.8"></label><label class="f">Unit (if different)<input id="lu" placeholder="e.g. mmol/L"></label><button class="btn" id="la" style="align-self:end">Add</button></div><datalist id="refl">'+R.ranges.map(r=>'<option value="'+esc(r.name)+'">').join("")+'</datalist><div id="lres"></div></div>';
+ (L.values.length?'<div style="overflow:auto"><table style="min-width:680px"><thead><tr><th>Test</th><th>Patient</th><th>Normal</th><th>Flag</th><th>From</th></tr></thead><tbody>'+L.values.map(x=>'<tr><td><b>'+esc(x.name||x.test)+'</b>'+(x.dept||x.group?'<br><small>'+esc([x.dept,x.group!==x.dept?x.group:""].filter(Boolean).join(" · "))+'</small>':"")+'</td><td style="'+(x.flag&&x.flag!=="normal"?"color:var(--red);font-weight:700":"")+'">'+esc(x.value)+' '+esc(x.unit||"")+(x.std!==undefined&&String(x.std)!==String(x.value).replace(/,/g,"")?'<br><small>= '+esc(x.std)+' '+esc(x.stdUnit)+'</small>':"")+'</td><td>'+esc(x.normal||"–")+(x.reportRange?' <small>(report)</small>':"")+'</td><td>'+(x.flag?'<span class="pill '+(FLC[x.flag]||"gry")+'">'+esc(x.flag)+'</span>':'<small>no range</small>')+'</td><td><small>'+esc(x.source)+'<br>'+tm(x.at)+'</small></td></tr>').join("")+'</tbody></table></div>':'<div class="empty">No lab values yet. They appear here from typed lab results, reports read with AI, or values you add below.</div>')+
+ ((L.reports||[]).length?'<h4 style="margin:14px 0 6px">Pathology, microbiology and radiology reports</h4>'+L.reports.map(r=>'<div class="aibox" style="background:var(--card);border-color:var(--line)"><small>'+esc(r.dept)+' · '+tm(r.at)+'</small><h4>'+esc(r.test)+'</h4><div style="white-space:pre-wrap;font-size:13.5px">'+esc(r.text)+'</div></div>').join(""):"")+'<div class="fr" style="margin-top:10px"><label class="f">Add a value · test<input id="lt" list="refl" placeholder="e.g. Haemoglobin"></label><label class="f">Value<input id="lv" placeholder="e.g. 9.8"></label><label class="f">Unit (if different)<input id="lu" placeholder="e.g. mmol/L"></label><button class="btn" id="la" style="align-self:end">Add</button></div><datalist id="refl">'+R.ranges.map(r=>'<option value="'+esc(r.name)+'">').join("")+'</datalist><div id="lres"></div></div>';
  $("#lnv",box).onclick=showNormals;
  $("#la",box).onclick=async()=>{const t=$("#lt",box).value.trim(),v=$("#lv",box).value.trim();if(!t||!v)return toast("Enter the test and its value");try{await api("/api/hmis/labvalues",{visitId:C.visit.id,manual:(L.manual||[]).concat([{test:t,value:v,unit:$("#lu",box).value.trim(),at:Date.now()}])});labPanel(box)}catch(e){toast(e.message)}};
  $("#lai",box)&&($("#lai",box).onclick=async()=>{const b=$("#lai",box);b.disabled=true;b.textContent="Interpreting…";
@@ -4855,6 +4916,53 @@ function renderRead(j,kind){const fl=(f)=>f==="critical"||f==="high"||f==="low"|
 aiReadReport=async function(id,btn){const v=C.visit||{},cs=v.caseSheet||{};btn.disabled=true;btn.textContent="Reading…";
  const ctx=typeof aiCase==="function"?aiCase(false):[(v.patient?.age||"")+" y "+(v.patient?.sex||""),(cs.chiefComplaints||[]).map(c=>c.complaint+" "+(c.duration||"")).join("; "),cs.hpi||""].filter(Boolean).join("\\n");
  try{const g=await guardIn(ctx);const r=await api("/api/ai/report",{fileId:id,context:g.text});renderRead(guardOut(r.read||{},g),"file");btn.textContent="AI read again"}catch(e){toast(e.message);btn.textContent="Read with AI"}btn.disabled=false};
+
+// ---------- final diagnosis: symptoms, signs, vitals, every lab / microbiology / pathology / radiology result together ----------
+FLC.positive="red";FLC.borderline="amb";
+async function addToRx(meds,advice,reviewInDays,reviewNote,dx){const v=C.visit,rx=JSON.parse(JSON.stringify(v.rx||{items:[]}));rx.items=rx.items||[];let n=0;
+ meds.forEach(m=>{if(!m||!m.generic)return;if(rx.items.some(x=>(x.generic||"").toLowerCase()===m.generic.toLowerCase()))return;rx.items.push({form:m.form||"",generic:m.generic,strength:m.strength||"",dose:m.dose||"",frequency:m.frequency||"",timing:m.timing||"After food",duration:m.duration||"",instructions:m.instructions||""});n++});
+ if(dx)rx.dx=dx;rx.advice=[...new Set([...(rx.advice||[]),...(advice||[]).filter(Boolean)])];
+ if(reviewInDays&&!rx.review){rx.review=new Date(Date.now()+reviewInDays*864e5).toISOString().slice(0,10);rx.reviewNote=rx.reviewNote||reviewNote||""}
+ await api("/api/doctor/visit/save",{id:v.id,patch:{rx}});v.rx=rx;return n}
+const _drawAI=drawAI;
+drawAI=function(){_drawAI();const F=AIS.f||(C.visit.work||{}).final||null,isD=isDoc(),li=x=>(x||[]).filter(Boolean).map(s=>'<li>'+esc(s)+'</li>').join("");
+ const box=document.createElement("div");box.className="panel";
+ let h='<h3>3 · Final diagnosis and management <small>symptoms, signs, vitals and every lab, microbiology, pathology and radiology result together</small></h3><div class="pb">'+(isD?'<button class="btn p" id="afd"'+(AIS.busy?" disabled":"")+'>'+(AIS.busy==="f"?"Comparing all the findings…":F?"Analyse again":"Analyse everything and give the final diagnosis")+'</button>':'<div class="empty">Only a doctor can ask for this.</div>');
+ if(F){const fd=F.finalDiagnosis||{};
+  h+=(F.summary?'<p style="margin-top:10px"><b>'+esc(F.summary)+'</b></p>':"")+((F.urgent||[]).filter(Boolean).length?'<div class="aibox" style="border-color:#f3b4b4;background:#fdeeee"><b style="color:var(--red)">Urgent</b><ul>'+li(F.urgent)+'</ul></div>':"");
+  if((F.systems||[]).length)h+='<h4 style="margin:12px 0 6px">System-by-system analysis</h4><div style="overflow:auto"><table style="min-width:760px"><thead><tr><th>System</th><th>Symptoms and signs</th><th>Lab / micro / pathology</th><th>Imaging</th><th>Interpretation</th></tr></thead><tbody>'+F.systems.map(x=>'<tr><td><b>'+esc(x.system)+'</b></td><td>'+esc(x.clinical||"")+'</td><td>'+esc(x.labs||"")+'</td><td>'+esc(x.imaging||"")+'</td><td>'+esc(x.interpretation||"")+'</td></tr>').join("")+'</tbody></table></div>';
+  if(F.correlation)h+='<h4 style="margin:12px 0 6px">How the findings fit together</h4><p>'+esc(F.correlation)+'</p>';
+  if((F.discordant||[]).filter(Boolean).length)h+='<p><b>Does not fit / needs explaining:</b></p><ul>'+li(F.discordant)+'</ul>';
+  if((F.missing||[]).filter(Boolean).length)h+='<p><b>Missing information:</b></p><ul>'+li(F.missing)+'</ul>';
+  h+='<div class="aibox"><small>Final diagnosis'+(F.confidence?" · confidence "+esc(F.confidence):"")+'</small><h4>'+esc(fd.diagnosis||"")+(fd.icd10?' <span class="pill gry">ICD-10 '+esc(fd.icd10)+'</span>':"")+'</h4>'+(fd.severity?'<p><b>Severity / stage:</b> '+esc(fd.severity)+'</p>':"")+((fd.basis||[]).length?'<ul>'+li(fd.basis)+'</ul>':"")+(isD&&fd.diagnosis?'<button class="btn p" id="afu">Use as final diagnosis</button>':"")+'</div>';
+  if((F.secondary||[]).length)h+='<p><b>Also present:</b></p><ul>'+F.secondary.map(x=>'<li>'+esc(x.diagnosis)+(x.icd10?' <small>('+esc(x.icd10)+')</small>':"")+' · <small>'+esc(x.basis||"")+'</small></li>').join("")+'</ul>';
+  if((F.excluded||[]).length)h+='<p><b>Considered and less likely:</b></p><ul>'+F.excluded.map(x=>'<li>'+esc(x.diagnosis)+' · <small>'+esc(x.why||"")+'</small></li>').join("")+'</ul>';
+  const M=F.management||{},s=M.surgical||{};
+  h+='<h4 style="margin:14px 0 6px">Management</h4>'+((M.immediate||[]).filter(Boolean).length?'<p><b>Immediate:</b></p><ul>'+li(M.immediate)+'</ul>':"");
+  if(s.recommended)h+='<div class="aibox"><small>Surgical · '+esc(s.urgency||"")+'</small><h4>'+esc(s.procedure||"")+'</h4>'+(s.indication?'<p><b>Indication:</b> '+esc(s.indication)+'</p>':"")+((s.preop||[]).length?'<p><b>Pre-op:</b> '+esc(s.preop.join("; "))+'</p>':"")+'</div>';
+  if((M.medicines||[]).length)h+='<div style="overflow:auto"><table style="min-width:800px"><thead><tr><th></th><th>Medicine</th><th>Dose</th><th>Frequency</th><th>Food</th><th>Duration</th><th>Why</th></tr></thead><tbody>'+M.medicines.map((m,i)=>'<tr><td><input type="checkbox" data-fm="'+i+'" checked></td><td><b>'+esc([m.form,m.generic,m.strength].filter(Boolean).join(" "))+'</b>'+(m.instructions?'<br><small>'+esc(m.instructions)+'</small>':"")+'</td><td>'+esc(m.dose||"")+'</td><td>'+esc(m.frequency||"")+'</td><td>'+esc(m.timing||"")+'</td><td>'+esc(m.duration||"")+'</td><td><small>'+esc(m.reason||"")+'</small></td></tr>').join("")+'</tbody></table></div>';
+  [["monitoring","Monitoring"],["referral","Referral"],["diet","Diet"],["lifestyle","Lifestyle"]].forEach(([k,l])=>{if((M[k]||[]).filter(Boolean).length)h+='<p><b>'+l+':</b></p><ul>'+li(M[k])+'</ul>'});
+  if(M.followUp)h+='<p><b>Follow-up:</b> '+esc(M.followUp)+(M.reviewInDays?' (review in '+esc(M.reviewInDays)+' days)':"")+'</p>';
+  if(F.patientExplanation)h+='<div class="aibox"><small>For the patient, in simple words</small><p>'+esc(F.patientExplanation)+'</p></div>';
+  if(isD)h+='<div class="acts"><button class="btn p" id="afm">Add ticked medicines, advice and review to the prescription</button></div>'}
+ h+='</div>';box.innerHTML=h;
+ const p3=$("#pane").querySelectorAll(".panel");p3[p3.length-1].after(box);
+ const W=()=>Object.assign({},C.visit.work||{});
+ $("#afd",box)&&($("#afd",box).onclick=async()=>{AIS.busy="f";drawAI();
+  try{const L=await api("/api/hmis/labvalues",{visitId:C.visit.id});
+   const byDept={};L.values.forEach(x=>{const d=x.dept||"Other";(byDept[d]=byDept[d]||[]).push((x.name||x.test)+": "+x.value+" "+(x.unit||"")+(x.std!==undefined&&String(x.std)!==String(x.value)?" (= "+x.std+" "+x.stdUnit+")":"")+" | normal "+(x.normal||"?")+" | "+(x.flag||"no range"))});
+   const labs=Object.entries(byDept).map(([d,a])=>d+":\\n"+a.join("\\n")).join("\\n\\n")||"No lab values recorded.";
+   const reps=(L.reports||[]).map(r=>r.dept+" · "+r.test+":\\n"+r.text).join("\\n\\n")||"No pathology, microbiology or radiology reports.";
+   const W0=C.visit.work||{},prev=[W0.assessment?.provisional?.diagnosis&&"Earlier AI provisional diagnosis: "+W0.assessment.provisional.diagnosis,(AIS.dx||W0.provisional)&&"Doctor's working diagnosis: "+(AIS.dx||W0.provisional)].filter(Boolean).join("\\n");
+   const stock=(STOCK||[]).filter(s=>(s.stock||0)>0).slice(0,120).map(s=>[s.generic,s.strength,s.form?"("+s.form+")":""].filter(Boolean).join(" ")).join("; ")||"not available";
+   const r=await aiJson("You are a senior consultant giving clinical decision support to a qualified doctor in an Indian hospital. Bring together EVERYTHING below: the symptoms and history, the examination signs and vitals, every laboratory value compared with the standard Indian normal range shown beside it (haematology, biochemistry, serology, microbiology, clinical pathology), the pathology and microbiology reports, and the radiology (reports and AI image readings). Compare each result with normal, then correlate the clinical picture with the investigations system by system, the way a consultant writes a final assessment.\\n\\nCASE\\n"+aiCase(true)+"\\n\\nLAB VALUES (test: value | normal | flag)\\n"+labs+"\\n\\nPATHOLOGY, MICROBIOLOGY AND RADIOLOGY REPORTS\\n"+reps+(prev?"\\n\\nEARLIER\\n"+prev:"")+"\\n\\nClinic pharmacy stock: "+stock+"\\n\\nRules: use only the findings given and never invent a value, sign or report; say what is missing; anything not recorded was not assessed (do not call it normal). Give one final diagnosis with its ICD-10 code and the findings that prove it, other diagnoses that are also present, and the main alternatives you considered with why they are less likely. Management must fit this patient (age, sex, allergies, kidney and liver function from the results, pregnancy): immediate steps, medicines by generic name with Indian adult doses, frequency in 1-0-1 notation, food timing (After food, Before food, With food, Empty stomach, At bedtime, As needed) and duration, surgery if indicated with urgency and pre-op work-up, monitoring, referral, diet, lifestyle and follow-up. Add a short explanation for the patient in simple words.\\nReply with ONLY this JSON: {\\"summary\\":\\"\\",\\"urgent\\":[\\"\\"],\\"systems\\":[{\\"system\\":\\"\\",\\"clinical\\":\\"\\",\\"labs\\":\\"\\",\\"imaging\\":\\"\\",\\"interpretation\\":\\"\\"}],\\"correlation\\":\\"\\",\\"discordant\\":[\\"\\"],\\"missing\\":[\\"\\"],\\"finalDiagnosis\\":{\\"diagnosis\\":\\"\\",\\"icd10\\":\\"\\",\\"severity\\":\\"\\",\\"basis\\":[\\"\\"]},\\"secondary\\":[{\\"diagnosis\\":\\"\\",\\"icd10\\":\\"\\",\\"basis\\":\\"\\"}],\\"excluded\\":[{\\"diagnosis\\":\\"\\",\\"why\\":\\"\\"}],\\"management\\":{\\"immediate\\":[\\"\\"],\\"medicines\\":[{\\"generic\\":\\"\\",\\"form\\":\\"Tab\\",\\"strength\\":\\"\\",\\"dose\\":\\"\\",\\"frequency\\":\\"1-0-1\\",\\"timing\\":\\"After food\\",\\"duration\\":\\"\\",\\"instructions\\":\\"\\",\\"reason\\":\\"\\"}],\\"surgical\\":{\\"recommended\\":false,\\"procedure\\":\\"\\",\\"indication\\":\\"\\",\\"urgency\\":\\"emergency|urgent|elective\\",\\"preop\\":[\\"\\"]},\\"monitoring\\":[\\"\\"],\\"referral\\":[\\"\\"],\\"diet\\":[\\"\\"],\\"lifestyle\\":[\\"\\"],\\"followUp\\":\\"\\",\\"reviewInDays\\":7},\\"patientExplanation\\":\\"\\",\\"confidence\\":\\"low|moderate|high\\"}");
+   AIS.f=r;const w=W();w.final=r;C.visit.work=w;await api("/api/doctor/visit/save",{id:C.visit.id,patch:{work:w}})}catch(e){toast(e.message)}
+  AIS.busy="";drawAI()});
+ $("#afu",box)&&($("#afu",box).onclick=async()=>{const d=F.finalDiagnosis.diagnosis;AIS.dx=d;const w=W();w.finalDx=d;w.final=F;try{await api("/api/doctor/visit/save",{id:C.visit.id,patch:{work:w,rx:Object.assign({},C.visit.rx||{items:[]},{dx:d})}});C.visit.work=w;C.visit.rx=Object.assign({},C.visit.rx||{items:[]},{dx:d});toast("Final diagnosis saved: "+d);drawAI()}catch(e){toast(e.message)}});
+ $("#afm",box)&&($("#afm",box).onclick=async()=>{const M=F.management||{},ms=$$("[data-fm]",box).filter(c=>c.checked).map(c=>M.medicines[+c.dataset.fm]);
+  const adv=[].concat(M.diet||[],M.lifestyle||[]).filter(Boolean);
+  try{const n=await addToRx(ms,adv,M.reviewInDays,M.followUp,F.finalDiagnosis?.diagnosis);toast(n+" medicine(s) added. Check them in Medicines, then send to the pharmacy.");TAB="med";drawChart()}catch(e){toast(e.message)}});
+};
 
 const _paneResults2=paneResults;
 paneResults=async function(){await _paneResults2();const box=document.createElement("div");box.className="panel";box.style.marginTop="12px";const g=$("#pane .grid2");if(g)g.after(box);else $("#pane").appendChild(box);labPanel(box)};
