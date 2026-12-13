@@ -1413,6 +1413,7 @@ async function handle(request, env) {
       try { await db(env); database = true; } catch { /* reported below */ }
       return json({ ok: true, service: "rx-clinic", database, video: liveKitReady(env), ai: !!(env.ANTHROPIC_API_KEY || env.OPENAI_API_KEY || env.AI), files: env.FILES ? "r2" : "d1", aiProvider: env.ANTHROPIC_API_KEY ? "claude" : env.OPENAI_API_KEY ? "openai" : env.AI ? "cloudflare-workers-ai" : "none", freeFallback: !!env.AI });
     }
+    if (path === "/icon.svg") return new Response(BRAND_MARK.replace('width="30" height="30" ', 'xmlns="http://www.w3.org/2000/svg" '), { headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=604800" } });
     if (path === "/qr.js") return new Response(QR_JS, { headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=604800" } });
     if (path === "/login" || path === "/portal" || path === "/terms" || path === "/hmis" || path === "/me") {
       const page = path === "/login" ? loginPage : path === "/portal" ? portalPage : path === "/hmis" ? hmisPage : path === "/me" ? mePage : termsPage;
@@ -2710,6 +2711,82 @@ async function handle(request, env) {
         }, rows, today });
     }
 
+    case "/api/hmis/timeline": {
+      // Everything about one patient in date order, plus trend series for common values.
+      await requireUser(env, body.session, ["doctor", "staff"]);
+      const pid = String(body.patientId || "").toUpperCase();
+      const p = await getDoc(env, "patients", pid);
+      if (!p) throw new HttpError(404, "Patient not found");
+      const ev = [], series = {};
+      const push = (k, t, v, f) => { if (!isFinite(v) || !t) return; (series[k] = series[k] || []).push({ t, v: Math.round(v * 100) / 100, f: !!f }); };
+      const MAP = { hb: "hb", fbs: "sugar", rbs: "sugar", ppbs: "sugar", hba1c: "hba1c", creat: "creat", tsh: "tsh", plt: "platelet", platelet: "platelet" };
+      const addLabs = (text, t, sex) => { for (const x of parseLabText(text)) { const c = compareLab(x.test, x.value, x.unit, sex); const k = MAP[c.ref]; if (k) push(k, t, (c.std ?? parseFloat(c.value)), c.flag && c.flag !== "normal"); } };
+      const visits = await listDocs(env, "visits", "json_extract(data, '$.patient.id') = ?", [pid]);
+      for (const v of visits) {
+        const t = v.createdAt || Date.parse(v.date) || 0;
+        ev.push({ kind: "visit", t, title: visitSummary(v.id, v).complaint || "OPD visit", text: [v.rx?.dx && "Diagnosis: " + v.rx.dx, v.doctor?.name].filter(Boolean).join(" · "), go: "v-" + v.id });
+        if (v.rx?.items?.length) ev.push({ kind: "rx", t: t + 1, title: v.rx.items.length + " medicine" + (v.rx.items.length > 1 ? "s" : ""), text: v.rx.items.map((i) => [i.generic, i.strength, i.frequency, i.duration].filter(Boolean).join(" ")).join("\n"), go: "v-" + v.id });
+        for (const l of v.vitalsLog || []) { const x = l.vitals || {}; push("weight", l.at, parseFloat(x.weight)); const sb = parseInt(String(x.bp || "").split("/")[0]); if (sb) push("sbp", l.at, sb, sb >= 140 || sb < 90); if (x.rbs) push("sugar", l.at, parseFloat(x.rbs), +x.rbs > 200); }
+        const tv = v.triage?.vitals || {}; if (!v.vitalsLog?.length) { push("weight", t, parseFloat(tv.weight)); const sb = parseInt(String(tv.bp || "").split("/")[0]); if (sb) push("sbp", t, sb, sb >= 140 || sb < 90); }
+        for (const o of await listDocs(env, "orders", "json_extract(data, '$.visitId') = ?", [v.id])) if (o.status === "reported") {
+          const at = o.reportedAt || t;
+          const img = o.modality && !/^lab$/i.test(o.modality);
+          const flags = img ? [] : parseLabText(o.result).map((x) => compareLab(x.test, x.value, x.unit, p.sex)).filter((c) => c.flag && c.flag !== "normal");
+          ev.push({ kind: img ? "img" : "lab", t: at, title: o.test, text: (o.impression ? "Impression: " + o.impression : flags.length ? flags.map((c) => (c.name || c.test) + " " + c.value + " (" + c.flag + ")").join(", ") : String(o.result || "").slice(0, 160)), flag: flags.some((c) => c.flag === "critical"), go: "v-" + v.id });
+          if (!img) addLabs(o.result, at, p.sex);
+        }
+        for (const m of v.labManual || []) addLabs(m.test + " " + m.value + " " + (m.unit || ""), m.at, p.sex);
+      }
+      for (const a of await listDocs(env, "admissions", "json_extract(data, '$.patient.id') = ?", [pid])) {
+        const ds = a.dischargeSummary?.fields || {};
+        ev.push({ kind: "ip", t: a.admittedAt || 0, title: "Admitted " + (a.no || ""), text: [a.reason, a.dischargedAt && "Discharged " + new Date(a.dischargedAt).toLocaleDateString("en-GB"), ds["Final diagnosis"] && "Final diagnosis: " + ds["Final diagnosis"]].filter(Boolean).join(" · "), go: "ip-" + a.id });
+        for (const o of await listDocs(env, "orders", "json_extract(data, '$.visitId') = ?", ["ip:" + a.id])) if (o.status === "reported") { ev.push({ kind: o.modality && !/^lab$/i.test(o.modality) ? "img" : "lab", t: o.reportedAt || a.admittedAt, title: o.test, text: o.impression || String(o.result || "").slice(0, 160), go: "ip-" + a.id }); addLabs(o.result, o.reportedAt || a.admittedAt, p.sex); }
+      }
+      for (const r of await listDocs(env, "requests", "json_extract(data, '$.type') = 'surgery' AND json_extract(data, '$.patient.id') = ?", [pid])) {
+        const n = r.ot?.opnote || {};
+        ev.push({ kind: "ot", t: r.ot?.outAt || Date.parse(r.date) || r.created || 0, title: n.procedure || r.fields?.procedure || "Operation", text: [r.ot?.status || r.status, n.findings && "Findings: " + n.findings].filter(Boolean).join(" · "), go: "ot-" + r.id });
+      }
+      const fr = (await D.prepare("SELECT id, json_extract(data, '$.name') AS name, json_extract(data, '$.at') AS at, json_extract(data, '$.aiRead') AS ai FROM docs WHERE coll = 'files' AND json_extract(data, '$.patientId') = ?").bind(pid).all()).results || [];
+      for (const f of fr) { let ai = null; try { ai = typeof f.ai === "string" ? JSON.parse(f.ai) : f.ai; } catch {} ev.push({ kind: "file", t: f.at || 0, title: f.name || "Report", text: ai?.result?.impression || ai?.result?.summary || "" }); for (const x of ai?.result?.findings || []) { const c = compareLab(x.test, x.value, x.unit, p.sex); const k = MAP[c.ref]; if (k) push(k, f.at, (c.std ?? parseFloat(c.value)), c.flag && c.flag !== "normal"); } }
+      for (const k in series) series[k].sort((a, b) => a.t - b.t);
+      return json({ events: ev.filter((e) => e.t).sort((a, b) => b.t - a.t).slice(0, 400), series });
+    }
+
+    case "/api/hmis/today": {
+      // The doctor's "Today": who is waiting, critical results, reports pending, reviews due, theatre list and inpatients to watch.
+      const me = await requireUser(env, body.session, ["doctor", "staff", "billing"]);
+      const { date } = clinicNow(env);
+      const visits = await listDocs(env, "visits", "json_extract(data, '$.date') = ?", [date]);
+      const orders = await listDocs(env, "orders", "json_extract(data, '$.date') >= ?", [new Date(Date.now() - 2 * 864e5 + 330 * 60000).toISOString().slice(0, 10)]);
+      const critical = [];
+      for (const o of orders) if (o.status === "reported" && o.result) {
+        const sex = o.patient?.sex || "";
+        const flags = parseLabText(o.result).map((x) => compareLab(x.test, x.value, x.unit, sex)).filter((c) => c.flag === "critical");
+        const q = compareQual(o.test, o.result);
+        if (flags.length || (q && q.flag === "positive" && /culture|cbnaat|genexpert|ns1|malaria|hiv|hbsag|troponin/i.test(o.test))) critical.push({ visitId: o.visitId, patient: o.patient, test: o.test, at: o.reportedAt || 0, items: flags.map((c) => (c.name || c.test) + " " + c.value + (c.unit ? " " + c.unit : "")).concat(q && !flags.length ? [o.test + ": " + String(o.result).slice(0, 60)] : []) });
+      }
+      const pending = orders.filter((o) => o.status !== "reported" && o.status !== "cancelled" && (o.orderedAt || 0) < Date.now() - 2 * 3600e3).map((o) => ({ visitId: o.visitId, patient: o.patient, test: o.test, at: o.orderedAt || 0 }));
+      const dueRows = await listDocs(env, "visits", "json_extract(data, '$.rx.review') = ?", [date]);
+      const cameToday = new Set(visits.map((v) => v.patient?.id).filter(Boolean));
+      const reviews = dueRows.map((v) => ({ visitId: v.id, patient: v.patient, note: v.rx?.reviewNote || "", dx: v.rx?.dx || "", came: cameToday.has(v.patient?.id) }));
+      const ot = (await listDocs(env, "requests", "json_extract(data, '$.type') = 'surgery'")).filter((r) => (r.ot?.schedule?.date || r.date) === date && !["cancelled"].includes(r.ot?.status || r.status))
+        .map((r) => ({ id: r.id, patient: r.patient, procedure: r.fields?.procedure || "", time: r.ot?.schedule?.time || r.fields?.time || "", status: r.ot?.status || r.status || "booked", surgeon: r.fields?.surgeon || "" })).sort((a, b) => String(a.time).localeCompare(String(b.time)));
+      const ipWatch = [];
+      for (const a of await listDocs(env, "admissions", "json_extract(data, '$.status') = 'admitted'")) {
+        const v = (a.vitalsLog || []).slice(-1)[0]?.vitals || {};
+        const why = [];
+        if (+v.temp >= 100.4) why.push("Temp " + v.temp);
+        if (+v.spo2 && +v.spo2 < 94) why.push("SpO₂ " + v.spo2);
+        if (+v.pulse > 110) why.push("Pulse " + v.pulse);
+        const sx = (await listDocs(env, "requests", "json_extract(data, '$.type') = 'surgery' AND json_extract(data, '$.patient.id') = ?", [a.patient?.id || ""])).filter((r) => r.ot?.pod?.length).map((r) => r.ot.pod.slice(-1)[0]);
+        for (const d of sx) { if (/Haemorrhagic|Bilious|Purulent|Feculent/.test(d.drainType || "")) why.push("POD " + d.day + " drain " + d.drainType); if (/Gaping|Discharge|Erythema/.test(d.wound || "")) why.push("Wound: " + d.wound); }
+        ipWatch.push({ id: a.id, no: a.no, patient: a.patient, bed: [a.ward, a.bed].filter(Boolean).join(" "), day: Math.max(1, Math.ceil((Date.now() - a.admittedAt) / 864e5)), why });
+      }
+      const waiting = visits.filter((v) => ["waiting", "consult"].includes(v.status || "waiting")).sort((x, y) => (y.urgent ? 1 : 0) - (x.urgent ? 1 : 0) || (x.createdAt || 0) - (y.createdAt || 0))
+        .map((v) => ({ visitId: v.id, patient: v.patient, token: v.token, urgent: !!v.urgent, at: v.createdAt || 0, complaint: visitSummary(v.id, v).complaint }));
+      return json({ date, me: me.user.name, waiting, seen: visits.length - waiting.length, critical: critical.sort((a, b) => b.at - a.at).slice(0, 20), pending: pending.slice(0, 30), reviews, ot, ip: ipWatch.sort((a, b) => b.why.length - a.why.length) });
+    }
+
     case "/api/hmis/chart": {
       await requireUser(env, body.session, ["doctor", "staff"]);
       const id = String(body.visitId || "");
@@ -3539,7 +3616,7 @@ export { allSlots, makeSession, requireStaff, issueToken, clinicNow, validAadhaa
 // Booking page opened from the clinic QR code. Plain HTML, no app needed.
 function bookingPage(c) {
   const esc = (x) => String(x || "").replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Book an appointment · ${esc(c.name)}</title>
 <style>
 :root{--bg:#f4f7f6;--card:#fff;--fg:#14201f;--muted:#5a6b68;--line:#d6e0dd;--teal:#0e6a64;--soft:#dfeeeb;--red:#b3261e}
@@ -3585,17 +3662,21 @@ catch(err){$("err").textContent=err.message}finally{$("go").disabled=false}};
 // ---------- web sign-in and portal ----------
 // Same look as the app's sign-in screen. Works in any browser and inside the app (WebView).
 
+// ---------- one visual identity: the Rx Clinic mark, colours and type, shared by every page and print ----------
+const BRAND = { teal: "#0f5f6b", deep: "#0a434b", coral: "#ff6f61", mint: "#2bb3a3" };
+const BRAND_MARK = '<svg viewBox="0 0 64 64" width="30" height="30" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#0f5f6b"/><text x="31" y="45" text-anchor="middle" font-family="Georgia,serif" font-weight="700" font-size="38" fill="#fff">℞</text><circle cx="50" cy="15" r="6" fill="#ff6f61"/></svg>';
+const BRAND_HEAD = '<link rel="icon" href="/icon.svg" type="image/svg+xml"><meta name="theme-color" content="#0f5f6b">';
 const WEB_CSS = `
-:root{--bg:#eef3f2;--card:#fff;--fg:#14201f;--muted:#5a6b68;--line:#cfdcd9;--teal:#0e6a64;--teal2:#0a524d;--soft:#e3efed;--red:#b3261e;--rose:#c95c5c;--band:#eef1f1}
+:root{--bg:#eef3f2;--card:#fff;--fg:#14201f;--muted:#5a6b68;--line:#cfdcd9;--teal:#0f5f6b;--teal2:#0a434b;--coral:#ff6f61;--soft:#e3efed;--red:#b3261e;--rose:#c95c5c;--band:#eef1f1}
 @media(prefers-color-scheme:dark){:root{--bg:#0d1514;--card:#16211f;--fg:#e6efed;--muted:#9db0ac;--line:#2b3b38;--teal:#5fc2b8;--teal2:#7fd3c9;--soft:#1b3330;--red:#f2867f;--rose:#d27272;--band:#1b2826}}
 *{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 "Segoe UI",Roboto,system-ui,-apple-system,sans-serif}
 a{color:var(--teal)}button{font:inherit;cursor:pointer}:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
 .logo{display:flex;align-items:center;justify-content:center;gap:10px;font:700 40px/1 Georgia,"Times New Roman",serif;color:var(--teal);letter-spacing:-.5px}
-.logo .rx{color:var(--red);font-size:46px}.logo small{display:block;font:600 11px/1 system-ui;letter-spacing:.32em;color:var(--muted);text-transform:uppercase;margin-top:6px;text-align:center}
+.logo .rx{color:var(--coral);font-size:46px}.logo small{display:block;font:600 11px/1 system-ui;letter-spacing:.32em;color:var(--muted);text-transform:uppercase;margin-top:6px;text-align:center}
 `;
 
 function loginPage() {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Sign in · Rx Clinic</title><style>${WEB_CSS}
 .wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:28px max(16px,env(safe-area-inset-left))}
 .card{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;box-shadow:0 18px 40px -28px rgba(10,40,36,.45)}
@@ -3674,7 +3755,7 @@ $("f").onsubmit=async(e)=>{e.preventDefault();$("err").textContent="";$("go").di
 }
 
 function portalPage() {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Rx Clinic</title><style>${WEB_CSS}
 header{background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2}
 .bar{max-width:1080px;margin:0 auto;display:flex;align-items:center;gap:14px;padding:12px max(16px,env(safe-area-inset-left))}
@@ -3740,7 +3821,7 @@ const list=(rows,empty)=>'<div class="list">'+(rows.length?rows.join(""):'<div c
 }
 
 function termsPage() {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Terms · Rx Clinic</title>
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1"><title>Terms · Rx Clinic</title>
 <style>${WEB_CSS}main{max-width:720px;margin:0 auto;padding:28px 18px 48px}h1{font:600 28px Georgia,serif}li{margin-bottom:8px}</style></head><body><main>
 <div class="logo" style="justify-content:flex-start"><span class="rx">℞</span>Rx Clinic</div><h1>Terms of use</h1>
 <ol>
@@ -3815,7 +3896,7 @@ function landingPage() {
     ["Gold", "5–20 doctors · full hospital · home care, mobile unit, insurance", "₹1,000", "per doctor login / month"],
     ["Platinum", "21+ doctors · OT · multi-speciality", "₹1,000", "per doctor login / month"],
   ];
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Rx Clinic · AI hospital and clinic software</title>
 <meta name="description" content="AI hospital and clinic management software for India: voice check-in in Tamil, Hindi and English, AI diagnosis support, prescriptions, teleconsult, lab, diagnostics, pharmacy, inpatient, OT, billing and insurance.">
 <style>
@@ -3937,7 +4018,7 @@ f.onsubmit=async(e)=>{e.preventDefault();m.className="msg";m.textContent="";b.di
 
 // ---------- HMIS web: doctor's dashboard and patient chart (/hmis) ----------
 function hmisPage() {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Rx Clinic HMIS</title><style>
 :root{--top:#0f5f6b;--top2:#0b4c56;--bg:#f3f6f7;--card:#fff;--fg:#17242a;--muted:#5d6d74;--line:#dbe4e7;--head:#1d6f86;--accent:#0e8a7d;--soft:#e6f2f1;--red:#c0392b;--amber:#b7791f;--green:#23855a;--banner:#f6c343;
 --t1:#ece9fb;--t1i:#5b4fcf;--t2:#fbe8f1;--t2i:#c2457f;--t3:#e2f4ec;--t3i:#23855a;--t4:#e0f3f8;--t4i:#1d7f9b;--t5:#fde7e5;--t5i:#c0392b}
@@ -4011,8 +4092,25 @@ label.f{display:grid;gap:4px;font-size:12px;color:var(--muted);font-weight:600}l
 @media(max-width:1000px){.tiles{grid-template-columns:repeat(3,minmax(0,1fr))}.grid2{grid-template-columns:1fr}}
 @media(max-width:760px){.chart{grid-template-columns:1fr}.side{position:static}.side dl{grid-template-columns:1fr 1fr}.vit{grid-template-columns:auto 1fr auto 1fr}.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.top input{display:none}.logo small{display:none}}
 @media print{.top,.tabs,.side,.acts,.btn,.sub{display:none!important}.chart{display:block}body{background:#fff}}
+
+.logo svg{flex:none;border-radius:8px;box-shadow:0 0 0 1px rgba(255,255,255,.25)}
+/* dark theme */
+html[data-theme=dark]{color-scheme:dark;--top:#0a3a41;--top2:#082f35;--bg:#0e1517;--card:#162124;--fg:#e3ecee;--muted:#9fb2b6;--line:#2a3a3e;--head:#2b8aa3;--accent:#3cc2b2;--soft:#1b3134;--red:#f08a7f;--amber:#e9b25a;--green:#5fcf98;--banner:#8a6d1c;
+ --t1:#272347;--t1i:#a99ff2;--t2:#3a2230;--t2i:#f09cc1;--t3:#183327;--t3i:#6fd4a0;--t4:#173039;--t4i:#6cc9e3;--t5:#3b2220;--t5i:#f2928a}
+html[data-theme=dark] input,html[data-theme=dark] select,html[data-theme=dark] textarea{background:#0f191b;border-color:var(--line);color:var(--fg)}
+html[data-theme=dark] [style*="background:#fff"],html[data-theme=dark] [style*="background:#f"],html[data-theme=dark] [style*="background:#e"]{background:var(--card)!important}
+html[data-theme=dark] svg[data-v]{background:#0f191b!important}html[data-theme=dark] svg[data-v] g:first-child{fill:#1d2b2e}
+html[data-theme=dark] .aibox{background:#13283a!important;border-color:#24496a!important}html[data-theme=dark] table tr:nth-child(even) td{background:transparent}
+html[data-theme=dark] .modal>div{background:var(--card);color:var(--fg)}html[data-theme=dark] img{opacity:.92}
+html[data-theme=dark] .nav,html[data-theme=dark] .side h4,html[data-theme=dark] .panel th,html[data-theme=dark] label.f input,html[data-theme=dark] label.f select,html[data-theme=dark] label.f textarea,html[data-theme=dark] .slots button,html[data-theme=dark] .days button,html[data-theme=dark] #srkp .bm.bot,html[data-theme=dark] .btn{background:var(--card);color:var(--fg)}
+html[data-theme=dark] .side h4{background:#1b282b}html[data-theme=dark] tr.r:hover td{background:#1b2a2d}html[data-theme=dark] .sysg button b{background:var(--bg)}
+html[data-theme=dark] .pill.red{background:#3b2220}html[data-theme=dark] .pill.amb{background:#3a2e16}html[data-theme=dark] .pill.grn{background:#183327}html[data-theme=dark] .pill.gry{background:#24302f}html[data-theme=dark] .prog{background:#2a3a3e}
+html[data-theme=dark] .btn.p{background:var(--accent);color:#06201d}html[data-theme=dark] .chip,html[data-theme=dark] .sub button,html[data-theme=dark] .tabs{background:transparent}html[data-theme=dark] .tile{filter:saturate(.9)}
+/* large text */
+html[data-big] main,html[data-big] .chart,html[data-big] .modal>div{zoom:1.2}html[data-big] .top{font-size:16px}
+@media print{html[data-theme=dark]{--bg:#fff;--card:#fff;--fg:#000;--muted:#444;--line:#ccc}}
 </style></head><body>
-<div class="top"><div class="logo" id="home"><b>℞</b>Rx Clinic<small>HMIS</small></div><input id="q" placeholder="Search patient: name, Patient ID, mobile"><div class="sp"></div>
+<div class="top"><div class="logo" id="home">${BRAND_MARK}<span>Rx Clinic</span><small>HMIS</small></div><button id="thm" title="Light, dark and large text" aria-label="Display: light, dark, large text" style="background:none;border:0;padding:4px 6px;display:grid;place-items:center"><svg viewBox="0 0 24 24" width="20" height="20"><circle cx="12" cy="12" r="9" fill="none" stroke="#fff" stroke-width="2"/><path d="M12 3a9 9 0 0 1 0 18z" fill="#fff"/></svg></button><input id="q" placeholder="Search patient: name, Patient ID, mobile"><div class="sp"></div>
 <div class="u"><b id="me"></b><br><span id="role"></span></div><button id="guard" title="Patient-data guard (OpenMed)">🛡️</button><button id="out">Sign out</button></div>
 <main id="app"><div class="empty">Loading…</div></main>
 <script type="module" src="/openmed/guard.js"></script>
@@ -4088,7 +4186,7 @@ function drawChart(){
  '<h4>ABHA <button id="abh" title="Add ABHA">+</button></h4><p style="font-family:ui-monospace,monospace;font-size:12px">'+esc([p.abha,p.abhaAddress].filter(Boolean).join(" · ")||"–")+'</p>'+
  '<h4>Allergy <button data-flag="allergy" title="Edit allergy">+</button></h4><p style="color:'+(C.flags.allergy?"var(--red)":"inherit")+'">'+esc(C.flags.allergy||"–")+'</p>'+
  '<h4>Remarks <button data-flag="remarks" title="Edit remarks">+</button></h4><p>'+esc(C.flags.remarks||"–")+'</p><div style="padding:8px 10px"><button class="btn" onclick="location.hash=\\'\\'">‹ All patients</button></div></aside>';
- const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["voice","Voice note","asmt"],["body","Body diagram","asmt"],["home","Home"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"]];
+ const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["voice","Voice note","asmt"],["body","Body diagram","asmt"],["home","Home"],["tl","Timeline","hist"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"]];
  $("#app").innerHTML='<div class="chart">'+side+'<section><div class="tabs">'+tabs.map(([k,l,i])=>'<button data-t="'+k+'" class="'+(TAB===k?"on":"")+'">'+ic(i||k)+l+'</button>').join("")+'</div><div id="pane"></div></section></div>';
  $$(".tabs button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;drawChart()});
  $$("[data-go]").forEach(b=>b.onclick=()=>{TAB=b.dataset.go;drawChart()});
@@ -4097,7 +4195,7 @@ function drawChart(){
   $("#abs").onclick=async()=>{try{const r=await api("/api/patients/update",{id:pid,patient:{abha:$("#abn").value,abhaAddress:$("#aba").value}});Object.assign(C.patient||{},{abha:r.patient.abha,abhaAddress:r.patient.abhaAddress});$$(".modal").forEach(m=>m.remove());toast("ABHA saved");drawChart()}catch(e){toast(e.message)}}});
  $$("[data-flag]").forEach(b=>b.onclick=async()=>{const k=b.dataset.flag;const pid=p.id||v.patient?.id;if(!pid)return toast("This patient has no Patient ID yet");
   const x=prompt2(k==="allergy"?"Allergies (drugs, food)":"Remarks",C.flags[k],async(val)=>{await api("/api/hmis/flags",{patientId:pid,[k]:val});C.flags[k]=val;drawChart();toast("Saved")})});
- ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,voice:paneVoice,body:paneBody,home:paneHome,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests}[TAB])();
+ ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,voice:paneVoice,body:paneBody,home:paneHome,tl:paneTimeline,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests}[TAB])();
 }
 function prompt2(title,val,onOk){const m=document.createElement("div");m.className="modal";m.innerHTML='<div><h3 style="margin-top:0">'+esc(title)+'</h3><textarea id="pv" rows="4" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:8px">'+esc(val||"")+'</textarea><div class="acts" style="margin-top:10px"><button class="btn" id="pc">Cancel</button><button class="btn p" id="po">Save</button></div></div>';
  document.body.appendChild(m);$("#pc",m).onclick=()=>m.remove();$("#po",m).onclick=async()=>{try{await onOk($("#pv",m).value);m.remove()}catch(e){toast(e.message)}}}
@@ -4917,7 +5015,7 @@ pageInsurance=async function(){const T=[["claims","Claims"],["elig","Eligibility
 const TA_TIME={"After food":"சாப்பிட்ட பின்","Before food":"சாப்பிடும் முன்","With food":"சாப்பாட்டுடன்","Empty stomach":"வெறும் வயிற்றில்","At bedtime":"தூங்கும் முன்","As needed":"தேவைப்படும் போது"};
 function taFreq(f){const m=String(f||"").match(/^(\\d+(?:\\.\\d+)?|½)\\s*-\\s*(\\d+(?:\\.\\d+)?|½)\\s*-\\s*(\\d+(?:\\.\\d+)?|½)(?:\\s*-\\s*(\\d+(?:\\.\\d+)?|½))?$/);if(!m)return "";const L=["காலை","மதியம்","இரவு"];const parts=[m[1],m[2],m[3]].map((x,i)=>x!=="0"?L[i]+" "+x:"").filter(Boolean);if(m[4]&&m[4]!=="0")parts.push("இரவு (தூங்கும் முன்) "+m[4]);return parts.join(" · ")}
 function letterhead(o){const c=CLIN||{},d=o.doctor||{},p=o.patient||{};const card=p.card||"",url=location.origin+"/me";
- return '<!doctype html><html><head><meta charset="utf-8"><title>'+esc(o.title)+' · '+esc(p.name||"")+'</title><style>@page{size:A4;margin:12mm 12mm 14mm}*{box-sizing:border-box}body{font:13px/1.45 "Segoe UI",system-ui,sans-serif;color:#13282b;margin:0}'+
+ return '<!doctype html><html><head><meta charset="utf-8">${BRAND_HEAD}<title>'+esc(o.title)+' · '+esc(p.name||"")+'</title><style>@page{size:A4;margin:12mm 12mm 14mm}*{box-sizing:border-box}body{font:13px/1.45 "Segoe UI",system-ui,sans-serif;color:#13282b;margin:0}'+
  '.lh{display:flex;gap:14px;align-items:center;border-bottom:3px solid #0f5f6b;padding-bottom:10px}.lg{width:54px;height:54px;border-radius:14px;background:#0f5f6b;color:#fff;display:grid;place-items:center;font:700 30px Georgia,serif}.cn{flex:1}.cn b{font:700 21px Georgia,serif;color:#0f5f6b;display:block}.cn small{color:#4a6366}.dr{text-align:right;font-size:12px}.dr b{font-size:14px}'+
  '.pt{display:grid;grid-template-columns:repeat(4,auto);gap:4px 18px;background:#f1f7f7;border-radius:8px;padding:8px 12px;margin:10px 0;font-size:12px}.pt span{color:#4a6366}.pt b{color:#13282b}'+
  'h2{font:700 15px system-ui;color:#0f5f6b;margin:12px 0 6px;text-transform:uppercase;letter-spacing:.06em}.rx{font:700 28px Georgia,serif;color:#0f5f6b;margin:4px 0}table{border-collapse:collapse;width:100%}th{background:#0f5f6b;color:#fff;font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.04em;padding:6px 8px;text-align:left}td{border-bottom:1px solid #d6e2e4;padding:7px 8px;vertical-align:top}tr:nth-child(even) td{background:#fafcfc}.ta{color:#4a6366;font-size:11.5px}'+
@@ -4946,6 +5044,49 @@ function printResults(orders,p){const rows=orders.filter(o=>o.status==="reported
  printDoc(letterhead({title:"Report",patient:p,doctor:{name:ME.name,qual:ME.qual,reg:ME.reg},body,sign:true,foot:"Results must be interpreted by your doctor with your symptoms."}))}
 const _paneResultsPr=paneResults;
 paneResults=function(){_paneResultsPr();const bar=$("#wrs")&&$("#wrs").parentNode;const host=bar||(()=>{const d=document.createElement("div");d.className="acts";d.style.margin="0 0 10px";$("#pane").insertBefore(d,$("#pane").firstChild);return d})();if($("#prr"))return;const b=document.createElement("button");b.className="btn";b.id="prr";b.textContent="Print reports";host.appendChild(b);b.onclick=()=>printResults(C.orders||[],C.patient||C.visit.patient||{})};
+
+// ---------- light / dark / large text ----------
+(function(){const H=document.documentElement;let T={};try{T=JSON.parse(localStorage.getItem("rx_theme")||"{}")}catch{}
+ const apply=()=>{const dark=T.mode==="dark"||(T.mode!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches);H.dataset.theme=dark?"dark":"light";if(T.big)H.dataset.big="1";else delete H.dataset.big};
+ apply();try{matchMedia("(prefers-color-scheme: dark)").addEventListener("change",apply)}catch{}
+ const b=document.getElementById("thm");if(!b)return;
+ b.onclick=()=>{const m=document.createElement("div");m.className="modal";m.innerHTML='<div style="max-width:340px"><h3 style="margin-top:0">Display</h3>'+[["auto","Follow the phone"],["light","Light"],["dark","Dark"]].map(([k,l])=>'<label style="display:flex;gap:8px;padding:6px 0"><input type="radio" name="tm" value="'+k+'"'+((T.mode||"auto")===k?" checked":"")+'> '+l+'</label>').join("")+'<hr style="border:0;border-top:1px solid var(--line)"><label style="display:flex;gap:8px;padding:6px 0"><input type="checkbox" id="tbg"'+(T.big?" checked":"")+'> Large text</label><div class="acts"><button class="btn p" id="tok">Done</button></div></div>';document.body.appendChild(m);
+  m.querySelectorAll("input").forEach(i=>i.onchange=()=>{T.mode=(m.querySelector("input[name=tm]:checked")||{}).value||"auto";T.big=m.querySelector("#tbg").checked;try{localStorage.setItem("rx_theme",JSON.stringify(T))}catch{}apply()});
+  m.querySelector("#tok").onclick=()=>m.remove();m.onclick=e=>{if(e.target===m)m.remove()}}})();
+
+// ---------- the doctor's "Today" home screen ----------
+async function drawToday(box){let T;try{T=await api("/api/hmis/today")}catch(e){box.innerHTML="";return}
+ const h=new Date().getHours(),greet=h<12?"Good morning":h<17?"Good afternoon":"Good evening",pn=p=>esc((p&&p.name)||"")+'<small style="color:var(--muted)"> '+esc((p&&p.id)||"")+'</small>';
+ const card=(title,n,col,body,empty)=>'<div class="panel" style="border-top:3px solid '+col+'"><h3 style="display:flex;gap:8px;align-items:center">'+title+'<span class="pill" style="margin-left:auto;background:'+col+';color:#fff">'+n+'</span></h3><div class="pb" style="max-height:260px;overflow:auto;padding-top:6px">'+(n?body:'<div class="empty" style="padding:10px">'+empty+'</div>')+'</div></div>';
+ const li=(go,html)=>'<div class="tdr" data-go="'+esc(go)+'" style="padding:7px 4px;border-bottom:1px solid var(--line);cursor:pointer">'+html+'</div>';
+ box.innerHTML='<div style="display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;margin:2px 0 10px"><div><div style="font:700 22px Georgia,serif;color:var(--accent)">'+greet+', '+esc(T.me||"")+'</div><div style="color:var(--muted)">'+new Date().toLocaleDateString("en-IN",{weekday:"long",day:"numeric",month:"long"})+' · '+T.waiting.length+' waiting · '+T.seen+' seen'+(T.ot.length?' · '+T.ot.length+' in theatre':"")+'</div></div><div class="sp" style="flex:1"></div>'+(T.waiting.length?'<button class="btn p" id="tnext">Call next patient ›</button>':"")+'</div>'+
+ '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-bottom:14px">'+
+ card("Needs attention now",T.critical.length+T.ip.filter(x=>x.why.length).length,"var(--red)",T.critical.map(c=>li("v-"+c.visitId,'<b style="color:var(--red)">⚠ '+esc(c.test)+'</b> · '+pn(c.patient)+'<br><small>'+esc(c.items.join("; "))+'</small>')).join("")+T.ip.filter(x=>x.why.length).map(x=>li("ip-"+x.id,'<b style="color:var(--red)">⚠ '+esc(x.bed||x.no)+'</b> · '+pn(x.patient)+'<br><small>'+esc(x.why.join("; "))+'</small>')).join(""),"Nothing critical. 👍")+
+ card("Waiting",T.waiting.length,"var(--accent)",T.waiting.map(w=>li("v-"+w.visitId,(w.urgent?'<span class="pill red">Emergency</span> ':"")+'<b>#'+esc(w.token)+'</b> '+pn(w.patient)+'<br><small>'+esc(w.complaint||"")+' · '+tm(w.at)+'</small>')).join(""),"No one is waiting.")+
+ card("Theatre today",T.ot.length,"#7b5cd6",T.ot.map(o=>li("ot-"+o.id,'<b>'+esc(o.time||"--:--")+'</b> '+esc(o.procedure)+'<br><small>'+pn(o.patient)+' · '+esc(o.status)+'</small>')).join(""),"No operations today.")+
+ card("Reviews due today",T.reviews.length,"#c98a14",T.reviews.map(r=>li("v-"+r.visitId,(r.came?'<span class="pill grn">came</span> ':'<span class="pill amb">not yet</span> ')+pn(r.patient)+'<br><small>'+esc([r.dx,r.note].filter(Boolean).join(" · "))+'</small>')).join(""),"No reviews due.")+
+ card("Reports pending",T.pending.length,"var(--head)",T.pending.map(o=>li("v-"+o.visitId,'<b>'+esc(o.test)+'</b> · '+pn(o.patient)+'<br><small>ordered '+tm(o.at)+'</small>')).join(""),"All reports are in.")+
+ card("Inpatients",T.ip.length,"var(--green)",T.ip.map(x=>li("ip-"+x.id,'<b>'+esc(x.bed||x.no)+'</b> · '+pn(x.patient)+' <small>day '+x.day+'</small>'+(x.why.length?'<br><small style="color:var(--red)">'+esc(x.why.join("; "))+'</small>':""))).join(""),"No inpatients.")+'</div>';
+ $$(".tdr",box).forEach(r=>r.onclick=()=>{location.hash=r.dataset.go});
+ $("#tnext",box)&&($("#tnext",box).onclick=()=>{location.hash="v-"+T.waiting[0].visitId})}
+const _dashboard=dashboard;
+dashboard=async function(date){await _dashboard(date);if(date&&date!==today())return;const app=$("#app");if(!app||$("#today"))return;const box=document.createElement("div");box.id="today";app.insertBefore(box,app.firstChild);drawToday(box)};
+
+// ---------- patient timeline: every visit, test, scan, prescription, admission and operation on one line, with trends ----------
+async function paneTimeline(){const v=C.visit,p=C.patient||v.patient||{},pid=p.id||v.patient?.id;const pane=$("#pane");if(!pid){pane.innerHTML='<div class="empty">No Patient ID yet.</div>';return}
+ pane.innerHTML='<div class="empty">Loading the timeline…</div>';let T;try{T=await api("/api/hmis/timeline",{patientId:pid})}catch(e){pane.innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}
+ const K={visit:["OPD visit","var(--accent)","🩺"],ip:["Admission","var(--green)","🛏️"],ot:["Operation","#7b5cd6","🔪"],lab:["Lab","var(--head)","🧪"],img:["Imaging","#c98a14","🩻"],file:["Report file","#6d7f84","📄"],rx:["Prescription","#e35d4f","℞"]};
+ let F="all";const series=T.series||{};
+ const spark=(k,label,unit)=>{const s=series[k]||[];if(s.length<2)return "";const W=220,H=56,vals=s.map(x=>x.v),mn=Math.min(...vals),mx=Math.max(...vals),r=mx-mn||1,t0=s[0].t,t1=s[s.length-1].t||t0+1;
+  const pts=s.map(x=>[8+(W-16)*((x.t-t0)/((t1-t0)||1)),H-8-(H-16)*((x.v-mn)/r)]);const last=s[s.length-1];
+  return '<div style="border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:var(--card)"><div style="display:flex;gap:6px;align-items:baseline"><b style="font-size:13px">'+label+'</b><span style="margin-left:auto;font:700 16px system-ui;color:'+(last.f?"var(--red)":"var(--fg)")+'">'+last.v+'</span><small style="color:var(--muted)">'+unit+'</small></div><svg viewBox="0 0 '+W+' '+H+'" style="width:100%;height:56px"><polyline fill="none" stroke="var(--accent)" stroke-width="2" points="'+pts.map(q=>q.map(n=>n.toFixed(1)).join(",")).join(" ")+'"/>'+pts.map((q,i)=>'<circle cx="'+q[0].toFixed(1)+'" cy="'+q[1].toFixed(1)+'" r="3" fill="'+(s[i].f?"var(--red)":"var(--accent)")+'"><title>'+esc(new Date(s[i].t).toLocaleDateString("en-GB")+": "+s[i].v)+'</title></circle>').join("")+'</svg><small style="color:var(--muted)">'+s.length+' values · '+new Date(t0).toLocaleDateString("en-GB",{month:"short",year:"2-digit"})+' – '+new Date(t1).toLocaleDateString("en-GB",{month:"short",year:"2-digit"})+'</small></div>'};
+ const draw=()=>{const L=T.events.filter(e=>F==="all"||e.kind===F);let lastY="";
+  const sp=[["hb","Haemoglobin","g/dL"],["sugar","Blood sugar","mg/dL"],["hba1c","HbA1c","%"],["creat","Creatinine","mg/dL"],["weight","Weight","kg"],["sbp","Systolic BP","mmHg"],["tsh","TSH","mIU/L"],["platelet","Platelets","/cumm"]].map(([k,l,u])=>spark(k,l,u)).filter(Boolean);
+  pane.innerHTML=(sp.length?'<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;margin-bottom:12px">'+sp.join("")+'</div>':"")+
+  '<div class="sub" style="margin-bottom:8px">'+[["all","Everything"]].concat(Object.entries(K).map(([k,[l]])=>[k,l])).map(([k,l])=>'<button data-k="'+k+'" class="'+(F===k?"on":"")+'">'+l+' <small>'+(k==="all"?T.events.length:T.events.filter(e=>e.kind===k).length)+'</small></button>').join("")+'</div>'+
+  '<div style="position:relative;padding-left:26px">'+(L.length?'<div style="position:absolute;left:10px;top:4px;bottom:4px;width:2px;background:var(--line)"></div>':"")+L.map(e=>{const y=new Date(e.t).getFullYear();const yh=y!==lastY?(lastY=y,'<div style="margin:12px 0 6px -26px;font:700 13px system-ui;color:var(--muted)">'+y+'</div>'):"";const [l,c,i]=K[e.kind]||["",""];
+   return yh+'<div class="tle" data-go="'+esc(e.go||"")+'" style="position:relative;margin:0 0 8px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--card);'+(e.go?"cursor:pointer":"")+'"><span style="position:absolute;left:-23px;top:10px;width:16px;height:16px;border-radius:50%;background:'+c+';display:grid;place-items:center;font-size:9px;color:#fff">'+(e.kind==="rx"?"℞":"")+'</span><div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><b>'+esc(e.title)+'</b><small style="color:'+c+';font-weight:600">'+i+' '+l+'</small><small style="margin-left:auto;color:var(--muted)">'+new Date(e.t).toLocaleDateString("en-GB",{day:"2-digit",month:"short",year:"numeric"})+'</small></div>'+(e.text?'<div style="font-size:13px;margin-top:3px;white-space:pre-wrap;'+(e.flag?"color:var(--red)":"")+'">'+esc(e.text)+'</div>':"")+'</div>'}).join("")+(L.length?"":'<div class="empty">Nothing here yet.</div>')+'</div>';
+  $$(".sub button",pane).forEach(b=>b.onclick=()=>{F=b.dataset.k;draw()});$$(".tle[data-go]",pane).forEach(x=>x.dataset.go&&(x.onclick=()=>{location.hash=x.dataset.go}))};draw()}
 
 // ================= menu, notifications, modules =================
 let PLANF=null;
@@ -5727,7 +5868,7 @@ async function razorpayWebhook(request, env) {
 
 // ---------- patient web portal (/me): records, bills, reports and messages ----------
 function mePage() {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>My Patient ID · Rx Clinic</title>
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>My Patient ID · Rx Clinic</title>
 <style>${WEB_CSS}main{max-width:680px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-left)) 40px;display:flex;flex-direction:column;gap:14px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}.id{background:var(--teal);color:#fff;border-radius:14px;padding:16px}.id b{font:600 28px ui-monospace,monospace;display:block}
 input,textarea{width:100%;padding:12px;border:1px solid var(--line);border-radius:8px;font:inherit;background:var(--card);color:var(--fg)}button{background:var(--teal);color:#fff;border:0;border-radius:8px;padding:12px 16px;font-weight:600}
