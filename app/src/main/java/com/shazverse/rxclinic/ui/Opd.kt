@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.EventRepeat
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.EventAvailable
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -148,6 +149,7 @@ fun DoctorHome(vm: CallViewModel, onBack: () -> Unit, onOpd: () -> Unit, onAppoi
             RoleCard("Patient records", "Find by Patient ID, mobile, Aadhaar or name; register; past visits", Icons.Filled.Badge, onPatients)
             if (vm.prefs.has("ip")) RoleCard("Inpatients", "Admitted patients, admit, ward charges", Icons.Filled.LocalHospital, onInpatients)
             RoleCard("Follow-ups", "Reviews due, missed reviews, call-back list", Icons.Filled.EventRepeat, onFollowUps)
+            RoleCard("Billing", "Consultation, medicine, lab and scan bills; collect cash, UPI or card; receipts", Icons.Filled.Payments) { onHmis("hmis:billing") }
             RoleCard("HMIS workspace", "Dashboard and full patient chart: assessment, monitoring, results, orders, medicines, requests", Icons.Filled.Dashboard) { onHmis("hmis") }
             if (vm.prefs.has("ot")) RoleCard("Operation theatre", "Theatre list, checklists, operation notes, post-op orders and monitoring", Icons.Filled.LocalHospital) { onHmis("hmis:ot") }
         }
@@ -250,6 +252,8 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
     val history = remember { mutableStateListOf<JSONObject>() }
     var letterOpen by remember { mutableStateOf(false) }
     var referOpen by remember { mutableStateOf(false) }
+    var billDept by remember { mutableStateOf<String?>(null) }
+    var billPick by remember { mutableStateOf(false) }
     // Drug search (RxNorm) and allergy cross-check (RxClass), through the server
     var drugHits by remember { mutableStateOf<JSONObject?>(null) }
     var drugBusy by remember { mutableStateOf(false) }
@@ -732,6 +736,7 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
                         OutlinedButton(onClick = { letterOpen = true }, modifier = Modifier.weight(1f)) { Text("Certificate / letter") }
                     }
                     OutlinedButton(onClick = { referOpen = true }, modifier = Modifier.fillMaxWidth()) { Text("Referral letter") }
+                    Button(onClick = { billPick = true }, modifier = Modifier.fillMaxWidth()) { Text("Bill this visit") }
                     Text("AI suggestions are for the doctor to verify. Nothing reaches the prescription until you add it.", color = Ui.Muted, fontSize = 12.sp)
                 }
             }
@@ -747,6 +752,22 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
             if (rx.isNotEmpty()) append("Treatment given: " + rx.joinToString(", ") { it.line() } + ".")
         }
         LetterDialog(vm, session, v.optJSONObject("patient") ?: JSONObject(), visitId, finalDx.ifBlank { provisional }, summary, onDismiss = { letterOpen = false })
+    }
+    if (billPick) androidx.compose.material3.AlertDialog(
+        onDismissRequest = { billPick = false },
+        title = { Text("Bill this visit") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("opd" to "Consultation and procedures", "pharmacy" to "Medicines from this prescription", "lab" to "Lab tests ordered", "diagnostics" to "Scans and X-ray ordered").forEach { (k, l) ->
+                    OutlinedButton(onClick = { billPick = false; billDept = k }, modifier = Modifier.fillMaxWidth()) { Text(l) }
+                }
+                Text("Prices come from the price list and the pharmacy stock. Save the prescription first to bill its medicines.", color = Ui.Muted, fontSize = 12.sp)
+            }
+        },
+        confirmButton = { TextButton(onClick = { billPick = false }) { Text("Cancel") } },
+    )
+    billDept?.let { d ->
+        BillEditor(vm, session, d, visitId = visitId, dispense = d == "pharmacy", onDismiss = { billDept = null }, onSaved = { billDept = null })
     }
     if (referOpen) visit?.let { v ->
         val cs = v.optJSONObject("caseSheet")
