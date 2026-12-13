@@ -1213,7 +1213,8 @@ const LETTER_TYPES = { certificate: "Medical certificate", fitness: "Fitness cer
 // Amounts are in rupees; medicine prices are MRP (tax included); clinical services carry no GST.
 
 const DEPTS = { pharmacy: "PH", lab: "LB", diagnostics: "DG", opd: "OP", ip: "IP" };
-const DEPT_ROLES = { pharmacy: ["pharmacy"], lab: ["lab"], diagnostics: ["diagnostics"], opd: ["billing", "staff"], ip: ["billing"] };
+// Doctors can bill too (solo clinics have no billing clerk). IP final bills stay with billing.
+const DEPT_ROLES = { pharmacy: ["pharmacy", "doctor", "billing"], lab: ["lab", "doctor", "billing"], diagnostics: ["diagnostics", "doctor", "billing"], opd: ["billing", "staff", "doctor"], ip: ["billing"] };
 const PAY_MODES = ["Cash", "UPI", "Card", "Insurance", "Advance", "Other"];
 const money = (x) => Math.round((Number(x) || 0) * 100) / 100;
 
@@ -2523,7 +2524,7 @@ async function handle(request, env) {
 
     case "/api/pay/link": {
       // UPI payment details for a bill; a Razorpay payment link when the clinic has added its keys.
-      await requireUser(env, body.session, ["billing", "pharmacy", "lab", "diagnostics", "staff"]);
+      await requireUser(env, body.session, ["billing", "pharmacy", "lab", "diagnostics", "staff", "doctor"]);
       const b = await getDoc(env, "bills", String(body.billId || ""));
       if (!b) throw new HttpError(404, "Bill not found");
       if (!(b.balance > 0)) throw new HttpError(400, "Nothing is due on this bill");
@@ -3265,7 +3266,7 @@ async function handle(request, env) {
     }
 
     case "/api/bills/list": {
-      const me = await requireUser(env, body.session, ["pharmacy", "lab", "diagnostics", "billing", "staff"]);
+      const me = await requireUser(env, body.session, ["pharmacy", "lab", "diagnostics", "billing", "staff", "doctor"]);
       const conds = [], args = [];
       let dept = String(body.dept || "");
       if (["pharmacy", "lab", "diagnostics"].includes(me.role)) dept = me.role;
@@ -3281,7 +3282,7 @@ async function handle(request, env) {
 
     case "/api/bills/patient": {
       // Hospital total for one patient: every department bill and inpatient stay.
-      await requireUser(env, body.session, ["billing", "staff"]);
+      await requireUser(env, body.session, ["billing", "staff", "doctor"]);
       const pid = String(body.patientId || "").toUpperCase();
       const p = await getDoc(env, "patients", pid);
       if (!p) throw new HttpError(404, "Patient not found");
@@ -4274,7 +4275,7 @@ function drawChart(){
  '<h4>ABHA <button id="abh" title="Add ABHA">+</button></h4><p style="font-family:ui-monospace,monospace;font-size:12px">'+esc([p.abha,p.abhaAddress].filter(Boolean).join(" · ")||"–")+'</p>'+
  '<h4>Allergy <button data-flag="allergy" title="Edit allergy">+</button></h4><p style="color:'+(C.flags.allergy?"var(--red)":"inherit")+'">'+esc(C.flags.allergy||"–")+'</p>'+
  '<h4>Remarks <button data-flag="remarks" title="Edit remarks">+</button></h4><p>'+esc(C.flags.remarks||"–")+'</p><div style="padding:8px 10px"><button class="btn" onclick="location.hash=\\'\\'">‹ All patients</button></div></aside>';
- const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["voice","Voice note","asmt"],["body","Body diagram","asmt"],["home","Home"],["tl","Timeline","hist"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"],["refer","Referral","req"]];
+ const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["voice","Voice note","asmt"],["body","Body diagram","asmt"],["home","Home"],["tl","Timeline","hist"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"],["refer","Referral","req"],["bill","Bill","ord"]];
  $("#app").innerHTML='<div class="chart">'+side+'<section><div class="tabs">'+tabs.map(([k,l,i])=>'<button data-t="'+k+'" class="'+(TAB===k?"on":"")+'">'+ic(i||k)+l+'</button>').join("")+'</div><div id="pane"></div></section></div>';
  $$(".tabs button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;drawChart()});
  $$("[data-go]").forEach(b=>b.onclick=()=>{TAB=b.dataset.go;drawChart()});
@@ -4283,7 +4284,7 @@ function drawChart(){
   $("#abs").onclick=async()=>{try{const r=await api("/api/patients/update",{id:pid,patient:{abha:$("#abn").value,abhaAddress:$("#aba").value}});Object.assign(C.patient||{},{abha:r.patient.abha,abhaAddress:r.patient.abhaAddress});$$(".modal").forEach(m=>m.remove());toast("ABHA saved");drawChart()}catch(e){toast(e.message)}}});
  $$("[data-flag]").forEach(b=>b.onclick=async()=>{const k=b.dataset.flag;const pid=p.id||v.patient?.id;if(!pid)return toast("This patient has no Patient ID yet");
   const x=prompt2(k==="allergy"?"Allergies (drugs, food)":"Remarks",C.flags[k],async(val)=>{await api("/api/hmis/flags",{patientId:pid,[k]:val});C.flags[k]=val;drawChart();toast("Saved")})});
- ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,voice:paneVoice,body:paneBody,home:paneHome,tl:paneTimeline,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests,refer:paneReferral}[TAB])();
+ ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,voice:paneVoice,body:paneBody,home:paneHome,tl:paneTimeline,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests,refer:paneReferral,bill:paneBill}[TAB])();
 }
 function prompt2(title,val,onOk){const m=document.createElement("div");m.className="modal";m.innerHTML='<div><h3 style="margin-top:0">'+esc(title)+'</h3><textarea id="pv" rows="4" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:8px">'+esc(val||"")+'</textarea><div class="acts" style="margin-top:10px"><button class="btn" id="pc">Cancel</button><button class="btn p" id="po">Save</button></div></div>';
  document.body.appendChild(m);$("#pc",m).onclick=()=>m.remove();$("#po",m).onclick=async()=>{try{await onOk($("#pv",m).value);m.remove()}catch(e){toast(e.message)}}}
@@ -5103,21 +5104,38 @@ pageInsurance=async function(){const T=[["claims","Claims"],["elig","Eligibility
 const TA_TIME={"After food":"சாப்பிட்ட பின்","Before food":"சாப்பிடும் முன்","With food":"சாப்பாட்டுடன்","Empty stomach":"வெறும் வயிற்றில்","At bedtime":"தூங்கும் முன்","As needed":"தேவைப்படும் போது"};
 function taFreq(f){const m=String(f||"").match(/^(\\d+(?:\\.\\d+)?|½)\\s*-\\s*(\\d+(?:\\.\\d+)?|½)\\s*-\\s*(\\d+(?:\\.\\d+)?|½)(?:\\s*-\\s*(\\d+(?:\\.\\d+)?|½))?$/);if(!m)return "";const L=["காலை","மதியம்","இரவு"];const parts=[m[1],m[2],m[3]].map((x,i)=>x!=="0"?L[i]+" "+x:"").filter(Boolean);if(m[4]&&m[4]!=="0")parts.push("இரவு (தூங்கும் முன்) "+m[4]);return parts.join(" · ")}
 function letterhead(o){const c=CLIN||{},d=o.doctor||{},p=o.patient||{};const card=p.card||"",url=location.origin+"/me";
- return '<!doctype html><html><head><meta charset="utf-8">${BRAND_HEAD}<title>'+esc(o.title)+' · '+esc(p.name||"")+'</title><style>@page{size:A4;margin:12mm 12mm 14mm}*{box-sizing:border-box}body{font:13px/1.45 "Segoe UI",system-ui,sans-serif;color:#13282b;margin:0}'+
- '.lh{display:flex;gap:14px;align-items:center;border-bottom:3px solid #0f5f6b;padding-bottom:10px}.lg{width:54px;height:54px;border-radius:14px;background:#0f5f6b;color:#fff;display:grid;place-items:center;font:700 30px Georgia,serif}.cn{flex:1}.cn b{font:700 21px Georgia,serif;color:#0f5f6b;display:block}.cn small{color:#4a6366}.dr{text-align:right;font-size:12px}.dr b{font-size:14px}'+
- '.pt{display:grid;grid-template-columns:repeat(4,auto);gap:4px 18px;background:#f1f7f7;border-radius:8px;padding:8px 12px;margin:10px 0;font-size:12px}.pt span{color:#4a6366}.pt b{color:#13282b}'+
- 'h2{font:700 15px system-ui;color:#0f5f6b;margin:12px 0 6px;text-transform:uppercase;letter-spacing:.06em}.rx{font:700 28px Georgia,serif;color:#0f5f6b;margin:4px 0}table{border-collapse:collapse;width:100%}th{background:#0f5f6b;color:#fff;font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.04em;padding:6px 8px;text-align:left}td{border-bottom:1px solid #d6e2e4;padding:7px 8px;vertical-align:top}tr:nth-child(even) td{background:#fafcfc}.ta{color:#4a6366;font-size:11.5px}'+
- '.flag{color:#c62828;font-weight:700}.ft{display:flex;gap:14px;align-items:flex-end;margin-top:22px;border-top:1px solid #d6e2e4;padding-top:10px}.qr svg{width:84px;height:84px}.ft .t{flex:1;font-size:11px;color:#4a6366}.sig{text-align:center;min-width:180px}.sig div{border-top:1px solid #13282b;margin-top:42px;padding-top:4px;font-size:12px}'+
- '.note{font-size:11px;color:#4a6366;margin-top:8px}@media print{.np{display:none}}@media screen{body{padding:18px;max-width:840px;margin:0 auto;background:#fff}}</style></head><body>'+
- '<div class="lh"><div class="lg">'+esc((c.name||"Rx")[0])+'</div><div class="cn"><b>'+esc(c.name||"Rx Clinic")+'</b><small>'+esc([c.address,c.phone&&"☎ "+c.phone].filter(Boolean).join(" · "))+'</small></div><div class="dr"><b>'+esc(d.name||"")+'</b><br>'+esc(d.qual||"")+(d.reg?'<br>Reg. No. '+esc(d.reg):"")+'</div></div>'+
- '<div class="pt"><span>Patient</span><b>'+esc(p.name||"")+'</b><span>Age / Sex</span><b>'+esc([p.age?p.age+" y":"",p.sex].filter(Boolean).join(" / "))+'</b><span>Patient ID</span><b>'+esc(p.id||"")+'</b><span>Date</span><b>'+new Date().toLocaleDateString("en-GB")+'</b>'+(card?'<span>Health card</span><b>'+esc(card)+'</b>':"")+(p.abha?'<span>ABHA</span><b>'+esc(p.abha)+'</b>':"")+(o.extra||"")+'</div>'+o.body+
- '<div class="ft"><div class="qr" id="qr"></div><div class="t">Scan to see your reports and prescriptions on your phone ('+esc(url.replace(/^https?:\\/\\//,""))+'). Sign in with '+(card?"your health card ID "+esc(card):"your Patient ID")+' and a one-time code.<br>'+esc(o.foot||"")+'</div>'+(o.sign===false?"":'<div class="sig"><div>'+esc(d.name||"Doctor")+'<br>Signature</div></div>')+'</div>'+
- '<div class="np" style="text-align:center;margin:18px"><button onclick="print()" style="padding:10px 22px;font-size:15px">Print</button></div>'+
- '<script src="/qr.js"><\\/script><script>try{var q=qrcode(0,"M");q.addData('+JSON.stringify(url+(card?"#c="+card:""))+');q.make();document.getElementById("qr").innerHTML=q.createSvgTag({cellSize:3,margin:0,scalable:true})}catch(e){}setTimeout(function(){print()},400)<\\/script></body></html>'}
-function printDoc(html){const w=window.open("","_blank");if(!w)return toast("Allow pop-ups to print");w.document.open();w.document.write(html);w.document.close()}
+ const cell=(l,v)=>'<td class="k">'+l+'</td><td class="v">'+v+'</td>';const pairs=[["Patient",esc(p.name||"")],["Age / Sex",esc([p.age?p.age+" y":"",p.sex].filter(Boolean).join(" / "))],["Patient ID",esc(p.id||"")],["Date",new Date().toLocaleDateString("en-GB")]].concat(card?[["Health card",esc(card)]]:[]).concat(p.abha?[["ABHA",esc(p.abha)]]:[]).concat(o.extra?[o.extra]:[]);
+ let rows="";for(let i=0;i<pairs.length;i+=2)rows+='<tr>'+cell(pairs[i][0],pairs[i][1])+(pairs[i+1]?cell(pairs[i+1][0],pairs[i+1][1]):'<td></td><td></td>')+'</tr>';
+ return '<!doctype html><html><head><meta charset="utf-8"><title>'+esc(o.title)+' · '+esc(p.name||"")+'</title><style>@page{size:A4;margin:12mm 12mm 14mm}*{box-sizing:border-box}body{font:11.5pt/1.45 "Segoe UI",Calibri,Arial,sans-serif;color:#13282b;margin:0}'+
+ 'table{border-collapse:collapse;width:100%}.lh td{vertical-align:middle;padding:0 0 8pt}.lh{border-bottom:2.5pt solid #0f5f6b}.lg{width:44pt;height:44pt;background:#0f5f6b;color:#fff;text-align:center;font:700 24pt Georgia,serif;border-radius:10pt}.cn b{font:700 17pt Georgia,serif;color:#0f5f6b;display:block}.cn small{color:#4a6366;font-size:9pt}.dr{text-align:right;font-size:9.5pt}.dr b{font-size:11pt}'+
+ '.pt{background:#f1f7f7;margin:8pt 0}.pt td{padding:3pt 8pt;font-size:9.5pt}.pt .k{color:#4a6366;width:15%}.pt .v{font-weight:700;width:35%}'+
+ 'h2{font:700 11pt "Segoe UI",Calibri,Arial,sans-serif;color:#0f5f6b;margin:10pt 0 4pt;text-transform:uppercase;letter-spacing:.5pt}.rx{font:700 22pt Georgia,serif;color:#0f5f6b;margin:2pt 0}.it th{background:#0f5f6b;color:#fff;font-weight:600;font-size:8.5pt;text-transform:uppercase;padding:5pt 6pt;text-align:left}.it td{border-bottom:.75pt solid #d6e2e4;padding:5pt 6pt;vertical-align:top}.ta{color:#4a6366;font-size:9pt}'+
+ '.flag{color:#c62828;font-weight:700}.ft{margin-top:16pt;border-top:.75pt solid #d6e2e4}.ft td{padding-top:8pt;vertical-align:bottom}.qr svg,.qr img{width:64pt;height:64pt}.ft .t{font-size:8.5pt;color:#4a6366;padding:0 10pt}.sig{text-align:center;width:150pt}.sig div{border-top:.75pt solid #13282b;margin-top:34pt;padding-top:3pt;font-size:9.5pt}'+
+ '.note{font-size:9pt;color:#4a6366;margin-top:6pt}@media screen{body{padding:18px;max-width:840px;margin:0 auto;background:#fff}}@media print{.np{display:none}}</style></head><body>'+
+ '<table class="lh"><tr><td style="width:52pt"><div class="lg">'+esc((c.name||"Rx")[0])+'</div></td><td class="cn" style="padding-left:8pt"><b>'+esc(c.name||"Rx Clinic")+'</b><small>'+esc([c.address,c.phone&&"Phone "+c.phone].filter(Boolean).join(" · "))+'</small></td><td class="dr"><b>'+esc(d.name||"")+'</b><br>'+esc(d.qual||"")+(d.reg?'<br>Reg. No. '+esc(d.reg):"")+'</td></tr></table>'+
+ '<table class="pt">'+rows+'</table>'+o.body+
+ '<table class="ft"><tr><td class="qr" style="width:70pt">%%QR%%</td><td class="t">Scan to see your reports and prescriptions on your phone ('+esc(url.replace(/^https?:\\/\\//,""))+'). Sign in with '+(card?"your health card ID "+esc(card):"your Patient ID")+' and a one-time code.<br>'+esc(o.foot||"")+'</td>'+(o.sign===false?"":'<td class="sig"><div>'+esc(d.name||"Doctor")+'<br>Signature</div></td>')+'</tr></table>'+
+ '<'+'!--QRDATA '+encodeURIComponent(url+(card?"#c="+card:""))+' --></body></html>'}
+function loadQr(){return window.qrcode?Promise.resolve():new Promise((ok,no)=>{const s=document.createElement("script");s.src="/qr.js";s.onload=ok;s.onerror=no;document.head.appendChild(s)})}
+async function printDoc(html){const m0=html.match(/<\\x21--QRDATA ([^ ]+) --\\x3e/),qtext=m0?decodeURIComponent(m0[1]):location.origin+"/me";let svg="",gif="";
+ try{await loadQr();const q=qrcode(0,"M");q.addData(qtext);q.make();svg=q.createSvgTag({cellSize:3,margin:0,scalable:true});gif=q.createDataURL(4,0)}catch{}
+ const title=(html.match(/<title>([^<]*)<\\/title>/)||[])[1]||"Rx Clinic";const fname=title.replace(/&[a-z#0-9]+;/gi," ").replace(/[^A-Za-z0-9 _.-]+/g," ").replace(/\\s+/g," ").trim().slice(0,80)||"Rx Clinic";
+ const forPrint=html.replace("%%QR%%",svg);
+ const wordBody=html.replace(/(<div style="white-space:pre-wrap">)([\\s\\S]*?)(<\\/div>)/g,(m,x,y,z)=>x+y.replace(/\\n/g,"<br>")+z).replace(/<td style="width:52pt"><div class="lg">([^<]*)<\\/div><\\/td>/,'<td style="width:40pt;background:#0f5f6b;color:#ffffff;text-align:center;font:bold 22pt Georgia,serif">$1</td>').replace(/<li>/g,'<li style="margin:0">').replace(/<table/g,'<table width="100%" cellpadding="4"').replace('<td class="dr">','<td class="dr" align="right" style="text-align:right">').replace(/<td class="cn"([^>]*)><b>/,'<td class="cn"$1><b style="font:bold 17pt Georgia,serif;color:#0f5f6b">');
+ const forWord=wordBody.replace("%%QR%%",gif?'<img src="'+gif+'" width="86" height="86" alt="QR">':"").replace('<html>','<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">').replace('<head>','<head><'+'!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View><w:Zoom>100</w:Zoom></w:WordDocument></xml><![endif]--><style>@page WordSection1{size:595.3pt 841.9pt;margin:34pt 34pt 40pt}div.WordSection1{page:WordSection1}</style>').replace('<body>','<body><div class="WordSection1">').replace('</body>','</div></body>');
+ const inApp=!!window.RxApp;
+ const choose=(fn)=>{const m=document.createElement("div");m.className="modal";m.innerHTML='<div style="max-width:380px"><h3 style="margin-top:0">'+esc(title)+'</h3><div style="display:grid;gap:8px"><button class="btn p" data-k="pdf" style="padding:12px">🖨️ Print or save as PDF</button><button class="btn" data-k="doc" style="padding:12px">📝 Download Word document (.doc)</button><button class="btn" data-k="view" style="padding:12px">👁️ Preview</button></div><p class="m" style="font-size:12px;margin:10px 0 0">'+(inApp?"To save a PDF: tap Print, then choose “Save as PDF” as the printer.":"To save a PDF: choose “Save as PDF” as the destination in the print window.")+'</p><div class="acts"><button class="btn" data-k="x">Close</button></div></div>';document.body.appendChild(m);
+  m.onclick=e=>{if(e.target===m)m.remove()};$$("[data-k]",m).forEach(b=>b.onclick=()=>{const k=b.dataset.k;if(k==="x")return m.remove();fn(k)})};
+ const word=()=>{const blob=new Blob(["﻿",forWord],{type:"application/msword"});if(inApp&&window.RxApp.saveFile){const r=new FileReader();r.onload=()=>window.RxApp.saveFile(fname+".doc","application/msword",String(r.result).split(",")[1]);r.readAsDataURL(blob);toast("Saving the Word document…");return}
+  const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=fname+".doc";document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),4000);toast("Word document downloaded")};
+ if(inApp){choose(k=>{if(k==="pdf")window.RxApp.printHtml(forPrint);else if(k==="doc")word();else{const m=document.createElement("div");m.className="modal";m.innerHTML='<div style="max-width:900px;width:96vw;max-height:88vh;overflow:auto;background:#fff;color:#13282b">'+forPrint.replace(/^[\\s\\S]*<body>/,"").replace(/<\\/body>[\\s\\S]*$/,"")+'<div class="acts"><button class="btn p" id="pvx">Close</button></div></div>';document.body.appendChild(m);$("#pvx",m).onclick=()=>m.remove()}});return}
+ const w=window.open("","_blank");if(!w){choose(k=>{if(k==="doc")word();else toast("Allow pop-ups to print")});return}
+ const bar='<div class="np" style="position:sticky;top:0;background:#fff;border-bottom:1px solid #d6e2e4;padding:10px;margin:-18px -18px 14px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;font:14px system-ui"><button onclick="print()" style="padding:9px 16px;background:#0f5f6b;color:#fff;border:0;border-radius:8px;font-weight:600">Print / Save as PDF</button><button id="dw" style="padding:9px 16px;border:1px solid #0f5f6b;color:#0f5f6b;background:#fff;border-radius:8px;font-weight:600">Download Word (.doc)</button><span style="align-self:center;color:#4a6366;font-size:12px">For PDF choose “Save as PDF” in the print window</span></div>';
+ w.document.open();w.document.write(forPrint.replace("<body>","<body>"+bar));w.document.close();
+ const dw=w.document.getElementById("dw");if(dw)dw.onclick=word;try{w.focus()}catch{}}
 function printRx(rx,p,v){const vit=(v&&v.triage&&v.triage.vitals)||{};const vt=[["bp","BP"],["pulse","Pulse"],["temp","Temp"],["spo2","SpO₂"],["weight","Wt"]].filter(([k])=>vit[k]).map(([k,l])=>l+" "+vit[k]).join(" · ");
  const body=(vt?'<p style="margin:0 0 4px"><b>Vitals:</b> '+esc(vt)+'</p>':"")+(rx.dx?'<p style="margin:0"><b>Diagnosis:</b> '+esc(rx.dx)+'</p>':"")+(C.flags&&C.flags.allergy?'<p class="flag" style="margin:4px 0 0">Allergy: '+esc(C.flags.allergy)+'</p>':"")+
- '<div class="rx">℞</div><table><thead><tr><th>#</th><th>Medicine</th><th>Dose</th><th>When</th><th>Days</th></tr></thead><tbody>'+(rx.items||[]).map((i,n)=>'<tr><td>'+(n+1)+'</td><td><b>'+esc([i.form,i.generic,i.strength].filter(Boolean).join(" "))+'</b>'+(i.instructions?'<br><span class="ta">'+esc(i.instructions)+'</span>':"")+'</td><td>'+esc(i.dose||"")+'</td><td>'+esc([i.frequency,i.timing].filter(Boolean).join(", "))+((taFreq(i.frequency)||TA_TIME[i.timing])?'<br><span class="ta">'+esc([taFreq(i.frequency),TA_TIME[i.timing]].filter(Boolean).join(" · "))+'</span>':"")+'</td><td>'+esc(i.duration||"")+'</td></tr>').join("")+'</tbody></table>'+
+ '<div class="rx">℞</div><table class="it"><thead><tr><th>#</th><th>Medicine</th><th>Dose</th><th>When</th><th>Days</th></tr></thead><tbody>'+(rx.items||[]).map((i,n)=>'<tr><td>'+(n+1)+'</td><td><b>'+esc([i.form,i.generic,i.strength].filter(Boolean).join(" "))+'</b>'+(i.instructions?'<br><span class="ta">'+esc(i.instructions)+'</span>':"")+'</td><td>'+esc(i.dose||"")+'</td><td>'+esc([i.frequency,i.timing].filter(Boolean).join(", "))+((taFreq(i.frequency)||TA_TIME[i.timing])?'<br><span class="ta">'+esc([taFreq(i.frequency),TA_TIME[i.timing]].filter(Boolean).join(" · "))+'</span>':"")+'</td><td>'+esc(i.duration||"")+'</td></tr>').join("")+'</tbody></table>'+
  ((rx.advice||[]).length?'<h2>Advice</h2><ul style="margin:0;padding-left:18px">'+rx.advice.map(a=>'<li>'+esc(a)+'</li>').join("")+'</ul>':"")+(rx.review?'<h2>Review</h2><p style="margin:0"><b>'+dt(rx.review)+'</b>'+(rx.reviewNote?' · '+esc(rx.reviewNote):"")+'</p>':"");
  printDoc(letterhead({title:"Prescription",patient:p,doctor:(v&&v.doctor&&v.doctor.name)?v.doctor:{name:ME.name,qual:ME.qual,reg:ME.reg},body,foot:"Take medicines only as written. Bring this prescription at your next visit."}))}
 const _paneMeds3=paneMeds;
@@ -5308,12 +5326,89 @@ async function paneReferral(){const D=refDefaults(),pane=$("#pane");let centres=
    $("#raiw").innerHTML='<div class="aibox"><small>AI rewrote the form from the case. Check every section.</small> <button class="btn" id="rund">Undo</button></div>';$("#rund").onclick=()=>{RF_FIELDS.forEach(([k])=>{$('[name='+k+']',F).value=before[k]});$("#raiw").innerHTML=""}}catch(e){toast(e.message)}
   b.disabled=false;b.textContent="Write with AI"})}
 function printReferral(r,p){const row=(l,x)=>x?'<h2>'+esc(l)+'</h2><div style="white-space:pre-wrap">'+esc(x)+'</div>':"";
- const body='<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px"><h2 style="font-size:18px;margin:4px 0">Referral letter</h2><b style="color:'+(r.urgency==="Emergency"?"#c62828":r.urgency==="Urgent"?"#b26a00":"#0f5f6b")+'">'+esc(r.urgency||"")+'</b></div>'+
+ const body='<table><tr><td><h2 style="font-size:15pt;margin:4pt 0">Referral letter</h2></td><td style="text-align:right"><b style="color:'+(r.urgency==="Emergency"?"#c62828":r.urgency==="Urgent"?"#b26a00":"#0f5f6b")+'">'+esc(r.urgency||"")+'</b></td></tr></table>'+
  '<p style="margin:2px 0"><b>To:</b> '+esc([r.toDoctor,r.dept].filter(Boolean).join(", "))+'<br><b>'+esc(r.centre||"")+'</b>'+(r.centreAddress?", "+esc(r.centreAddress):"")+(r.centrePhone?" · ☎ "+esc(r.centrePhone):"")+'</p><p style="margin:6px 0">Respected Sir / Madam, I am referring the above patient for your expert opinion and further management.</p>'+
  RF_FIELDS.map(([k,l])=>row(l,r[k])).join("")+'<h2>Transfer</h2><p style="margin:0">'+esc([r.transport&&"Transport: "+r.transport,r.escort&&"Escort: "+r.escort,r.docs&&"Documents sent: "+r.docs].filter(Boolean).join(" · "))+'</p>'+
  '<p class="note">Kindly send your findings and advice back with the patient. Contact: '+esc(r.refDoctor||"")+(r.refPhone?", "+esc(r.refPhone):"")+'.</p>';
- printDoc(letterhead({title:"Referral",patient:p,doctor:{name:r.refDoctor,qual:r.refQual,reg:r.refReg},extra:'<span>Referral date</span><b>'+esc(dt(r.date||today()))+'</b>',body}))}
+ printDoc(letterhead({title:"Referral",patient:p,doctor:{name:r.refDoctor,qual:r.refQual,reg:r.refReg},extra:["Referral date",esc(dt(r.date||today()))],body}))}
 function ipReferral(){return paneReferral()}
+
+// ---------- billing in the HMIS: new bills (consultation, medicines, lab, scans), today's bills, collect payment, receipts ----------
+const BDEPT={opd:"Consultation & procedures",pharmacy:"Medicines (pharmacy)",lab:"Lab tests",diagnostics:"Scans & X-ray"};
+let BTAB="list",BF={date:"",dept:""};
+const inr2=x=>"₹"+(Math.round((+x||0)*100)/100).toLocaleString("en-IN",{minimumFractionDigits:0,maximumFractionDigits:2});
+const bstat=b=>'<span class="pill '+({paid:"grn",partial:"amb",unpaid:"red","to-ip":"gry","on-ip-bill":"gry",cancelled:"gry"}[b.status]||"")+'">'+esc({"to-ip":"on IP account","on-ip-bill":"on IP bill"}[b.status]||b.status)+'</span>';
+async function pageBilling(){BF.date=BF.date||today();
+ const T=[["list","Bills"],["new","New bill"],["total","Patient total"]].concat(ME.role==="billing"||ME.role==="admin"?[["day","Collections"]]:[]);
+ $("#app").innerHTML=shell("Billing",T,BTAB);bindTabs(t=>{BTAB=t;pageBilling()});const mb=$("#mb");
+ if(BTAB==="new")return billEditor(mb,{});
+ if(BTAB==="total"){mb.innerHTML='<div class="bar2"><input id="tq" class="chip" placeholder="Patient ID, health card or mobile" style="min-width:260px"><button class="btn p" id="tg">Show</button></div><div id="tr"></div>';
+  $("#tg").onclick=async()=>{try{const p=await findPatient($("#tq").value);const r=await api("/api/bills/patient",{patientId:p.id});
+   $("#tr").innerHTML=tiles([["Billed",inr2(r.total.billed),"t4"],["Paid",inr2(r.total.paid),"t3"],["Due",inr2(r.total.due),r.total.due>0?"t5":"t3"]])+billTable(r.bills);bindBillRows(r.bills)}catch(e){toast(e.message)}};return}
+ if(BTAB==="day"){let s;try{s=await api("/api/bills/summary",{from:BF.date,to:BF.date})}catch(e){mb.innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}
+  mb.innerHTML='<div class="bar2"><input type="date" id="bd" class="chip" value="'+BF.date+'"></div>'+tiles(Object.entries(s.byMode||{}).map(([k,v],i)=>[k,inr2(v),["t3","t4","t1","t2","t5"][i%5]]).concat([["Total collected",inr2(s.collected||Object.values(s.byMode||{}).reduce((a,b)=>a+b,0)),"t3"]]))+
+  panel("By department",["Department","Bills","Billed","Collected"],Object.entries(s.byDept||{}).filter(([,v])=>v.count).map(([k,v])=>'<tr><td>'+esc(BDEPT[k]||k)+'</td><td>'+v.count+'</td><td>'+inr2(v.billed)+'</td><td>'+inr2(v.collected)+'</td></tr>'),"No bills on this day");$("#bd").onchange=e=>{BF.date=e.target.value;pageBilling()};return}
+ let L=[];try{L=(await api("/api/bills/list",{date:BF.date,dept:BF.dept})).bills}catch(e){mb.innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}
+ const act=L.filter(b=>b.status!=="cancelled");
+ mb.innerHTML='<div class="bar2"><input type="date" id="bd" class="chip" value="'+BF.date+'">'+[["","All"]].concat(Object.entries(BDEPT)).map(([k,l])=>'<button class="chip'+(BF.dept===k?" on":"")+'" data-d="'+k+'">'+esc(l)+'</button>').join("")+'<div class="sp"></div><button class="btn p" id="bn">+ New bill</button></div>'+
+  tiles([["Bills",act.length,"t4"],["Billed",inr2(act.reduce((a,b)=>a+b.total,0)),"t1"],["Collected",inr2(act.reduce((a,b)=>a+b.paid,0)),"t3"],["Due",inr2(act.reduce((a,b)=>a+(b.status==="to-ip"?0:b.balance),0)),"t5"]])+billTable(L);
+ $("#bd").onchange=e=>{BF.date=e.target.value;pageBilling()};$$("[data-d]",mb).forEach(b=>b.onclick=()=>{BF.dept=b.dataset.d;pageBilling()});$("#bn").onclick=()=>{BTAB="new";pageBilling()};bindBillRows(L)}
+function billTable(L){return '<div class="tbl-wrap"><table><thead><tr><th>Bill</th><th>Patient</th><th>For</th><th>Total</th><th>Paid</th><th>Due</th><th>Status</th></tr></thead><tbody>'+(L.map((b,i)=>'<tr class="r" data-bi="'+i+'"><td><b>'+esc(b.no)+'</b><br><small>'+tm(b.created)+'</small></td><td>'+esc(b.patient&&b.patient.name||"")+'<br><small>'+esc(b.patient&&b.patient.id||"")+'</small></td><td>'+esc(BDEPT[b.dept]||b.deptName||b.dept)+'</td><td>'+inr2(b.total)+'</td><td>'+inr2(b.paid)+'</td><td style="'+(b.balance>0&&b.status!=="to-ip"?"color:var(--red);font-weight:700":"")+'">'+inr2(b.balance)+'</td><td>'+bstat(b)+'</td></tr>').join("")||'<tr><td colspan="7"><div class="empty">No bills.</div></td></tr>')+'</tbody></table></div>'}
+function bindBillRows(L){$$("tr[data-bi]").forEach(tr=>tr.onclick=()=>billView(L[+tr.dataset.bi]))}
+function billView(b){const m=document.createElement("div");m.className="modal";const due=b.balance>0&&!["cancelled","to-ip","on-ip-bill"].includes(b.status);
+ m.innerHTML='<div style="max-width:640px;width:96vw;max-height:90vh;overflow:auto"><h3 style="margin:0 0 4px">'+esc(b.deptName||BDEPT[b.dept])+' bill '+esc(b.no)+' '+bstat(b)+'</h3><p class="m" style="margin:0 0 8px">'+esc(b.patient.name)+' · '+esc(b.patient.id||"walk-in")+' · '+tm(b.created)+'</p>'+
+ '<table><thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead><tbody>'+b.items.map(it=>'<tr><td>'+esc(it.desc)+'</td><td>'+it.qty+'</td><td>'+inr2(it.rate)+'</td><td>'+inr2(it.amount)+'</td></tr>').join("")+'</tbody></table>'+
+ '<p style="text-align:right;margin:6px 0">Subtotal '+inr2(b.subtotal)+(b.discount?' · Discount '+inr2(b.discount):"")+'<br><b style="font-size:17px">Total '+inr2(b.total)+'</b><br>Paid '+inr2(b.paid)+' · <b style="color:'+(b.balance>0?"var(--red)":"var(--green)")+'">Due '+inr2(b.balance)+'</b></p>'+
+ ((b.payments||[]).length?'<p class="m" style="font-size:12px">'+b.payments.map(p=>esc(p.mode)+' '+inr2(p.amount)+(p.ref?' ('+esc(p.ref)+')':"")+' · '+tm(p.at)+' · '+esc(p.by||"")).join("<br>")+'</p>':"")+
+ (due?'<div class="fr" id="pf">'+fld("amount","Amount received",{v:String(b.balance)})+fld("mode","Mode",{opts:["Cash","UPI","Card","Insurance","Other"]})+fld("ref","Reference (UPI / card)")+'</div>':"")+
+ '<div class="acts">'+(due?'<button class="btn" id="po">UPI QR / link</button><button class="btn p" id="pc">Collect payment</button>':"")+'<button class="btn" id="pr">Print receipt</button><button class="btn" id="pw"><span style="color:#25d366">●</span> WhatsApp</button>'+(!b.paid&&!["cancelled","on-ip-bill"].includes(b.status)?'<button class="btn" id="px" style="color:var(--red)">Cancel bill</button>':"")+'<button class="btn" id="pq">Close</button></div></div>';
+ document.body.appendChild(m);m.onclick=e=>{if(e.target===m)m.remove()};$("#pq",m).onclick=()=>m.remove();
+ const refresh=nb=>{m.remove();if(nb)billView(nb);if(location.hash==="#billing")pageBilling();else if(C&&TAB==="bill")paneBill()};
+ $("#pc",m)&&($("#pc",m).onclick=async()=>{const f=readForm($("#pf",m));try{const r=await api("/api/bills/pay",{id:b.id,amount:+f.amount,mode:f.mode,ref:f.ref});toast("Payment saved");refresh(r.bill)}catch(e){toast(e.message)}});
+ $("#po",m)&&($("#po",m).onclick=()=>payOnline(b.id,b));
+ $("#px",m)&&($("#px",m).onclick=async()=>{if(!confirm("Cancel bill "+b.no+"?"))return;try{await api("/api/bills/cancel",{id:b.id});toast("Bill cancelled");refresh()}catch(e){toast(e.message)}});
+ $("#pr",m).onclick=()=>printReceipt(b);
+ $("#pw",m).onclick=()=>waSend(b.patient.phone,"*"+((CLIN&&CLIN.name)||"Rx Clinic")+"* · "+(b.deptName||"")+" bill "+b.no+"\\n"+b.patient.name+"\\n\\n"+b.items.map(it=>it.desc+" × "+it.qty+" = "+inr2(it.amount)).join("\\n")+"\\n\\nTotal "+inr2(b.total)+(b.paid?"\\nPaid "+inr2(b.paid):"")+(b.balance>0?"\\nDue "+inr2(b.balance):"\\nFully paid. Thank you."))}
+function printReceipt(b){const body='<table><tr><td><h2 style="font-size:15pt;margin:4pt 0">'+esc(b.balance>0?"Bill":"Receipt")+'</h2></td><td style="text-align:right"><b>'+esc(b.deptName||"")+' · '+esc(b.no)+'</b><br>'+tm(b.created)+'</td></tr></table>'+
+ '<table class="it"><thead><tr><th>#</th><th>Item</th><th style="text-align:right">Qty</th><th style="text-align:right">Rate</th><th style="text-align:right">Amount</th></tr></thead><tbody>'+b.items.map((it,i)=>'<tr><td>'+(i+1)+'</td><td>'+esc(it.desc)+'</td><td style="text-align:right">'+it.qty+'</td><td style="text-align:right">'+inr2(it.rate)+'</td><td style="text-align:right">'+inr2(it.amount)+'</td></tr>').join("")+'</tbody></table>'+
+ '<table style="margin-top:6pt"><tr><td></td><td style="width:45%;text-align:right;line-height:1.7">Subtotal '+inr2(b.subtotal)+(b.discount?'<br>Discount − '+inr2(b.discount):"")+'<br><b style="font-size:13pt">Total '+inr2(b.total)+'</b><br>Paid '+inr2(b.paid)+((b.payments||[]).length?' ('+esc([...new Set(b.payments.map(p=>p.mode))].join(", "))+')':"")+'<br><b style="color:'+(b.balance>0?"#c62828":"#1a7f4b")+'">'+(b.balance>0?"Balance due "+inr2(b.balance):"Fully paid")+'</b></td></tr></table>'+
+ '<p class="note">'+((CLIN&&CLIN.gstin)?"GSTIN "+esc(CLIN.gstin)+" · ":"")+'This is a computer-generated '+(b.balance>0?"bill":"receipt")+'.</p>';
+ printDoc(letterhead({title:(b.balance>0?"Bill ":"Receipt ")+b.no,patient:b.patient,doctor:{name:b.createdBy||ME.name},body,sign:true,foot:"Thank you. Keep this "+(b.balance>0?"bill":"receipt")+" for your records."}))}
+async function billEditor(box,o){const mb=box;let dept=o.dept||"opd",P=o.patient||null,draft=null,tariffL=[];
+ const load=async()=>{draft=null;mb.innerHTML='<div class="empty">Loading…</div>';
+  try{draft=await api("/api/bills/draft",{dept,visitId:o.visitId||"",patientId:P?P.id:""});if(!P&&draft.patient&&draft.patient.name)P=draft.patient}catch(e){draft={items:[],orderIds:[],patient:P||{}};toast(e.message)}
+  try{tariffL=(await api("/api/tariff/list",{dept})).tariff||[]}catch{tariffL=[]}
+  if(dept==="pharmacy"&&(!STOCK||!STOCK.length)){try{STOCK=(await api("/api/pharmacy/stock")).stock}catch{STOCK=[]}}
+  draw()};
+ const cat=()=>dept==="pharmacy"?(STOCK||[]).map(s=>({name:[s.generic,s.strength,s.form].filter(Boolean).join(" "),price:s.price||s.mrp||0,ref:s.id,stock:s.stock})):tariffL.map(t=>({name:t.name,price:t.price}));
+ const draw=()=>{const items=draft.items.map(x=>Object.assign({},x));
+  mb.innerHTML='<div class="grid2" style="grid-template-columns:minmax(0,1.6fr) minmax(0,.9fr)"><div class="panel"><h3>New bill</h3><div class="pb" id="be">'+
+  '<div class="fr">'+(o.lockPatient?'<div style="flex:1"><b>'+esc(P&&P.name||"")+'</b> <small>'+esc(P&&P.id||"")+'</small></div>':'<label class="f">Patient<input id="bp" placeholder="Patient ID, health card or mobile" value="'+esc(P?P.id||P.name:"")+'"></label><button class="btn" id="bpf" style="align-self:end">Find</button>')+'</div>'+(P&&!o.lockPatient?'<p class="m" style="margin:0 0 6px"><b>'+esc(P.name)+'</b> · '+esc(P.id||"")+' · '+esc(P.phone||"")+'</p>':"")+
+  '<div class="sub" style="margin:4px 0 8px">'+Object.entries(BDEPT).map(([k,l])=>'<button data-bd="'+k+'" class="'+(dept===k?"on":"")+'">'+esc(l)+'</button>').join("")+'</div>'+
+  '<datalist id="bcat">'+cat().map(c=>'<option value="'+esc(c.name)+'">'+inr2(c.price)+(c.stock!=null?" · "+c.stock+" in stock":"")+'</option>').join("")+'</datalist>'+
+  '<table><thead><tr><th>Item</th><th style="width:70px">Qty</th><th style="width:100px">Rate ₹</th><th style="width:90px">Amount</th><th></th></tr></thead><tbody id="bi"></tbody></table><button class="btn" id="ba" style="margin-top:6px">+ Add item</button>'+
+  (draft.admission?'<label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="btip"> Put on the inpatient account ('+esc(draft.admission.no)+', '+esc(draft.admission.ward||"")+' '+esc(draft.admission.bed||"")+')</label>':"")+
+  '</div></div><div class="panel"><h3>Payment</h3><div class="pb" id="bpay"><div id="btot" style="font-size:15px;line-height:1.8"></div><div class="fr">'+fld("discount","Discount ₹",{v:"0"})+'</div><div class="fr">'+fld("amount","Amount received ₹")+fld("mode","Mode",{opts:["Cash","UPI","Card","Insurance","Other"]})+'</div>'+fld("ref","Reference (UPI / card)")+fld("note","Note")+'<div class="acts"><button class="btn" id="bs0">Save unpaid</button><button class="btn p" id="bs1">Save & collect</button></div></div></div></div>';
+  const rowsHtml=()=>items.map((it,i)=>'<tr><td><input data-k="desc" data-i="'+i+'" list="bcat" value="'+esc(it.desc)+'" style="width:100%"></td><td><input data-k="qty" data-i="'+i+'" inputmode="decimal" value="'+esc(it.qty)+'" style="width:60px"></td><td><input data-k="rate" data-i="'+i+'" inputmode="decimal" value="'+esc(it.rate)+'" style="width:90px"></td><td>'+inr2((+it.qty||0)*(+it.rate||0))+'</td><td><button class="btn" data-del="'+i+'" style="padding:2px 8px">✕</button></td></tr>').join("")||'<tr><td colspan="5"><div class="empty" style="padding:8px">No items yet. Add consultation, procedure, medicine or test.</div></td></tr>';
+  const sub=()=>items.reduce((a,it)=>a+(+it.qty||0)*(+it.rate||0),0);
+  const tot=()=>{const d=Math.min(sub(),Math.max(0,+$('#bpay [name=discount]').value||0)),t=sub()-d;$("#btot").innerHTML='Subtotal '+inr2(sub())+(d?'<br>Discount − '+inr2(d):"")+'<br><b style="font-size:20px">Total '+inr2(t)+'</b>';const a=$('#bpay [name=amount]');if(!a.dataset.touched)a.value=t?String(Math.round(t*100)/100):"";return t};
+  const redraw=()=>{$("#bi").innerHTML=rowsHtml();$$("#bi input").forEach(x=>x.oninput=x.onchange=()=>{const it=items[+x.dataset.i];it[x.dataset.k]=x.value;if(x.dataset.k==="desc"&&x.type!=="number"){const c=cat().find(c=>c.name===x.value);if(c&&(!+it.rate)){it.rate=c.price;it.ref=c.ref||"";const r=$('#bi input[data-k=rate][data-i="'+x.dataset.i+'"]');r&&(r.value=c.price)}}tot();if(x.dataset.k!=="desc"){const td=x.closest("tr").children[3];td.textContent=inr2((+it.qty||0)*(+it.rate||0))}});$$("#bi [data-del]").forEach(b=>b.onclick=()=>{items.splice(+b.dataset.del,1);redraw()});tot()};
+  redraw();$("#ba").onclick=()=>{items.push({desc:"",qty:1,rate:0});redraw();$$('#bi input[data-k=desc]').slice(-1)[0].focus()};
+  $('#bpay [name=discount]').oninput=tot;$('#bpay [name=amount]').oninput=e=>{e.target.dataset.touched=1};
+  $$("[data-bd]",mb).forEach(b=>b.onclick=()=>{dept=b.dataset.bd;if(o.visitId||P)load();else{draft={items:[],orderIds:[]};load()}});
+  $("#bpf")&&($("#bpf").onclick=async()=>{try{P=await findPatient($("#bp").value);o.visitId="";load()}catch(e){toast(e.message)}});
+  const save=async(collect)=>{const clean=items.filter(it=>String(it.desc).trim()&&+it.qty>0);if(!P||!(P.id||P.name))return toast("Choose the patient");if(!clean.length)return toast("Add at least one item");const f=readForm($("#bpay")),toIp=$("#btip")&&$("#btip").checked;
+   try{const r=await api("/api/bills/save",{bill:{dept,patient:P,visitId:draft.visitId||o.visitId||"",items:clean.map(it=>({desc:it.desc,qty:+it.qty,rate:+it.rate,ref:it.ref||"",unit:it.unit||""})),discount:+f.discount||0,note:f.note,toIp,orderIds:draft.orderIds||[]},pay:collect&&!toIp?{amount:+f.amount||0,mode:f.mode,ref:f.ref}:null});
+    toast("Bill "+r.bill.no+" saved"+(collect&&!toIp?" · "+inr2(r.bill.paid)+" received":""));if(o.onSaved)o.onSaved(r.bill);else{BTAB="list";pageBilling()}billView(Object.assign({id:r.bill.id||r.id},r.bill))}catch(e){toast(e.message)}};
+  $("#bs0").onclick=()=>save(false);$("#bs1").onclick=()=>save(true)};
+ if(P||o.visitId)load();else{draft={items:[],orderIds:[],patient:{}};draw()}}
+async function paneBill(){const v=C.visit,p=C.patient||v.patient||{},pane=$("#pane");let L=[];try{L=p.id?(await api("/api/bills/list",{patientId:p.id})).bills:[]}catch{}
+ const mine=L.filter(b=>b.visitId===v.id),other=L.filter(b=>b.visitId!==v.id&&b.status!=="cancelled"&&b.balance>0&&b.status!=="to-ip");
+ pane.innerHTML='<div class="panel"><h3>Bill this visit</h3><div class="pb"><div style="display:flex;gap:8px;flex-wrap:wrap">'+Object.entries(BDEPT).map(([k,l])=>'<button class="btn'+(k==="opd"?" p":"")+'" data-nb="'+k+'">+ '+esc(l)+'</button>').join("")+'</div><p class="m" style="font-size:12px;margin:8px 0 0">Consultation fills from the price list (new or review); medicines from this prescription with pharmacy prices; lab tests and scans from the orders not yet billed.</p></div></div>'+
+ '<div style="margin-top:10px">'+'<h3 style="font-size:14px;margin:8px 0">Bills of this visit</h3>'+billTable(mine)+(other.length?'<h3 style="font-size:14px;margin:14px 0 8px;color:var(--red)">Other unpaid bills of this patient</h3>'+billTable(other):"")+'</div><div id="bed"></div>';
+ $$("tr[data-bi]",pane).forEach((tr,i)=>{});const all=mine.concat(other);$$("tr[data-bi]",pane).forEach((tr,idx)=>tr.onclick=()=>billView(idx<mine.length?mine[+tr.dataset.bi]:other[+tr.dataset.bi]));
+ $$("[data-nb]",pane).forEach(b=>b.onclick=()=>{const box=document.createElement("div");box.className="modal";box.innerHTML='<div style="max-width:1100px;width:98vw;max-height:94vh;overflow:auto"><div style="display:flex;justify-content:flex-end"><button class="btn" id="bclose">Close</button></div><div id="bmb"></div></div>';document.body.appendChild(box);$("#bclose",box).onclick=()=>box.remove();
+  billEditor($("#bmb",box),{dept:b.dataset.nb,visitId:v.id,patient:Object.assign({id:p.id||v.patient?.id,name:p.name,phone:p.phone||v.patient?.phone,age:p.age,sex:p.sex},{}),lockPatient:true,onSaved:()=>{box.remove();paneBill()}})})}
 
 // ================= menu, notifications, modules =================
 let PLANF=null;
@@ -5321,7 +5416,7 @@ const has=(f)=>!PLANF||PLANF[f]!==false;
 const MENU=[["","Dashboard",["doctor","staff","billing"],null],["beds","Beds",["doctor","staff","billing"],"ip"],["ot","Theatre",["doctor","staff","billing"],"ot"],["followups","Follow-ups",["doctor","staff","billing"],null],
  ["pharmacy","Pharmacy",["pharmacy"],null],["lab","Lab & scans",["lab","diagnostics"],null],["insurance","Insurance",["billing"],"insurance"],["homecare","Home care",["doctor","staff","billing"],"homecare"],
  ["camps","Camps",["doctor","staff","billing"],"mobileunit"],["accounts","Accounts",["billing"],"reports"],["messages","Messages",["doctor","staff","billing"],"chat"],
- ["bot","SRK Bot",["doctor","staff","billing","pharmacy","lab","diagnostics"],null],["er","Emergency",["doctor","staff","billing"],"er"],["store","Store",["doctor","staff","billing","pharmacy","lab","diagnostics"],"store"],["mrd","Records",["doctor","staff","billing"],"mrd"],["drugs","Drugs",["doctor","staff","pharmacy"],null]];
+ ["bot","SRK Bot",["doctor","staff","billing","pharmacy","lab","diagnostics"],null],["er","Emergency",["doctor","staff","billing"],"er"],["store","Store",["doctor","staff","billing","pharmacy","lab","diagnostics"],"store"],["mrd","Records",["doctor","staff","billing"],"mrd"],["billing","Billing",["doctor","staff","billing"],null],["drugs","Drugs",["doctor","staff","pharmacy"],null]];
 const canSee=(roles)=>ME.role==="admin"||roles.includes(ME.role);
 async function ensureMe(){
  if(!ME.role){const m=await api("/api/me");CLIN=m.clinic||{};ME={name:m.user?.name,role:m.role,branch:m.user?.branch||""};$("#me").textContent=ME.name||"";$("#role").textContent=ROLE[ME.role]||ME.role}
@@ -6062,7 +6157,7 @@ route=async function(){
  if((m=h.match(/^#msg-(.+)$/)))return await pageMessages(m[1]);if(h==="#messages")return await pageMessages();
  if(h==="#bot"){BOT.open=true;BOT.tab=(location.hash==="#bot"&&BOT.last)?BOT.last:"bot";botDraw();history.replaceState(null,"",BOT.from||"#");return route()}
  BOT.from=h||"#";
- if(h==="#er")return await pageEmergency();if(h==="#store")return await pageStore();if(h==="#mrd")return await pageMrd();if(h==="#drugs")return await pageDrugs();
+ if(h==="#er")return await pageEmergency();if(h==="#store")return await pageStore();if(h==="#mrd")return await pageMrd();if(h==="#drugs")return await pageDrugs();if(h==="#billing")return await pageBilling();
  if(ME.role==="pharmacy")return await pagePharmacy();if(ME.role==="lab"||ME.role==="diagnostics")return await pageLab();
  return await dashboard()}catch(e){$("#app").innerHTML='<div class="empty">'+esc(e.message)+'</div>'}
 };

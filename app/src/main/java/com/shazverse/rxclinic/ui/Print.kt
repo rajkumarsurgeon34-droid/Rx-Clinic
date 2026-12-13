@@ -1,7 +1,16 @@
 package com.shazverse.rxclinic.ui
 
 import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.File
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.print.PrintAttributes
@@ -40,6 +49,38 @@ object Printer {
     }
 }
 
+/** Saves a file made by the HMIS page (e.g. a Word document) to Downloads/Rx Clinic and offers to open it. */
+object FileSaver {
+    fun save(context: Context, name: String, mime: String, b64: String) {
+        val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return
+        val safe = name.replace(Regex("[^A-Za-z0-9 ._-]"), "_").take(100).ifBlank { "Rx Clinic.doc" }
+        var uri: Uri? = null
+        var where = "Downloads/Rx Clinic"
+        if (Build.VERSION.SDK_INT >= 29) {
+            runCatching {
+                val v = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safe)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Rx Clinic")
+                }
+                uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)?.also { u ->
+                    context.contentResolver.openOutputStream(u)?.use { it.write(bytes) }
+                }
+            }
+        }
+        if (uri == null) {
+            val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val f = File(dir, safe).apply { writeBytes(bytes) }
+            uri = FileProvider.getUriForFile(context, context.packageName + ".files", f)
+            where = "the app (share it to keep a copy)"
+        }
+        Toast.makeText(context, "Saved $safe to $where", Toast.LENGTH_LONG).show()
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(Intent.createChooser(view, "Open with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
+}
+
 internal fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 private val LONG_DATE = DateTimeFormatter.ofPattern("d MMMM yyyy", Locale.ENGLISH)
 internal fun longDate(iso: String): String = runCatching { LocalDate.parse(iso).format(LONG_DATE) }.getOrDefault(iso)
@@ -51,20 +92,20 @@ internal fun page(prefs: Prefs, title: String, body: String, signer: String = pr
     return """<!doctype html><html><head><meta charset="utf-8"><style>
 @page { size: A4; margin: 14mm 14mm 16mm; }
 body { font-family: "Noto Sans", Roboto, Arial, sans-serif; color: #15201f; font-size: 11.5pt; line-height: 1.45; margin: 0; }
-.head { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2.5px solid #0e6a64; padding-bottom: 8px; }
-.name { font-family: Georgia, "Noto Serif", serif; font-size: 21pt; font-weight: 700; color: #0e6a64; }
-.rx { color: #b3261e; }
+.head { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2.5px solid #0f5f6b; padding-bottom: 8px; }
+.name { font-family: Georgia, "Noto Serif", serif; font-size: 21pt; font-weight: 700; color: #0f5f6b; }
+.rx { color: #ff6f61; }
 .sub { font-size: 9.5pt; color: #4b5b58; }
 .right { text-align: right; font-size: 9.5pt; color: #4b5b58; }
 h1 { font-family: Georgia, serif; font-size: 15pt; margin: 14px 0 8px; text-align: center; letter-spacing: .5px; }
 .meta { display: flex; flex-wrap: wrap; gap: 4px 18px; background: #eef4f3; border-radius: 6px; padding: 7px 10px; font-size: 10.5pt; margin-bottom: 10px; }
 .meta b { font-weight: 600; }
 table { width: 100%; border-collapse: collapse; margin: 6px 0 10px; font-size: 10.5pt; }
-th { text-align: left; background: #0e6a64; color: #fff; font-weight: 600; padding: 5px 7px; }
+th { text-align: left; background: #0f5f6b; color: #fff; font-weight: 600; padding: 5px 7px; }
 td { border-bottom: 1px solid #d6e0dd; padding: 5px 7px; vertical-align: top; }
 td.r, th.r { text-align: right; }
 .tot td { font-weight: 700; border-bottom: 0; }
-h3 { font-size: 11.5pt; margin: 12px 0 4px; color: #0e6a64; }
+h3 { font-size: 11.5pt; margin: 12px 0 4px; color: #0f5f6b; }
 ul { margin: 2px 0 6px; padding-left: 18px; }
 .sign { margin-top: 36px; display: flex; justify-content: flex-end; }
 .sign div { text-align: center; min-width: 200px; border-top: 1px solid #15201f; padding-top: 4px; font-size: 10pt; }
