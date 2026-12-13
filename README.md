@@ -31,6 +31,7 @@ Video calls are built in, using the same engine as **SRK Meet** (LiveKit): the d
 - **Insurance eligibility:** CMCHIS, PM-JAY (including 70+ Vay Vandana), the Tamil Nadu elderly scheme, CGHS/ECHS/ESI and 25 private insurers with TPAs; documents to bring, official links, and AI-drafted pre-authorisation notes.
 - **ABHA:** record the ABHA number and address on the patient and print it. Live ABDM linking needs NHA registration (HFR, HPR, sandbox client ID/secret as ABDM_CLIENT_ID and ABDM_CLIENT_SECRET).
 - **Printed prescription and reports:** letterhead with doctor's registration, Tamil dosing line under each medicine, and a QR code that opens the patient's reports.
+- **Look and feel:** one Rx Clinic identity (℞ mark, teal and coral, same on the app, web, patient page and prints), dark mode and large text (◐ button), the doctor's **Today** screen (who is waiting, critical results, theatre list, reviews due, pending reports, inpatients to watch) and a **patient timeline** of every visit, test, scan, prescription, admission and operation with trend graphs (Hb, sugar, HbA1c, creatinine, BP, weight).
 - **Plans:** Bronze, Silver, Gold, Platinum at ₹1,000 per doctor login per month (GST extra).
 
 ## How it fits together

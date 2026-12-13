@@ -11,10 +11,10 @@ object Ui {
     val Surface = Color(0xFFFFFFFF)
     val Card = Color(0xFFFFFFFF)
     val CardHigh = Color(0xFFE8EFED)
-    val Rose = Color(0xFFC95C5C)
+    val Rose = Color(0xFFFF6F61)     // brand coral
     val Line = Color(0xFFD6E0DD)
-    val Blue = Color(0xFF0E6A64)     // primary: scrub green
-    val Teal = Color(0xFF0E6A64)     // accent text
+    val Blue = Color(0xFF0F5F6B)     // primary: Rx Clinic teal (same as web and prints)
+    val Teal = Color(0xFF0F5F6B)     // accent text
     val TealSoft = Color(0xFFDFEEEB)
     val Red = Color(0xFFB3261E)
     val Amber = Color(0xFF8F5A00)
