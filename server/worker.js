@@ -1828,6 +1828,8 @@ async function handle(request, env) {
       if (!v) throw new HttpError(404, "Visit not found");
       const patch = body.patch || {};
       for (const k of ["work", "rx", "caseSheet"]) if (k in patch) v[k] = patch[k];
+      if (Array.isArray(patch.bodyMap)) v.bodyMap = patch.bodyMap.slice(0, 60).map((m) => ({ view: m.view === "back" ? "back" : "front", x: Math.max(0, Math.min(200, +m.x || 0)), y: Math.max(0, Math.min(436, +m.y || 0)), t: Math.max(0, Math.min(9, parseInt(m.t) || 0)), region: clean(m.region, 80), size: clean(m.size, 12), note: clean(m.note, 300) }));
+      if (patch.voice) v.voice = { text: clean(patch.voice.text, 20000), at: Date.now(), by: me.user.name };
       if (patch.rx && me.uid !== "pin") v.doctor = { id: me.uid, name: me.user.name, qual: me.user.qual || "", reg: me.user.reg || "" };
       if (["waiting", "consult", "sent", "dispensed", "done"].includes(patch.status)) v.status = patch.status;
       if (JSON.stringify(v).length > 900000) throw new HttpError(413, "This case sheet is too large to save");
@@ -3245,6 +3247,38 @@ async function handle(request, env) {
       return json({ read, text: reportLines(read) });
     }
 
+    case "/api/ai/transcribe": {
+      // Voice dictation to text. OpenAI Whisper if a key is set, otherwise Cloudflare Workers AI Whisper (free allowance).
+      await requireUser(env, body.session, ["doctor"]);
+      await rateLimit(env, request, "transcribe", 60, 60);
+      const b64 = String(body.audio || "").replace(/^data:[^,]*,/, "");
+      if (b64.length < 200) throw new HttpError(400, "No audio received");
+      if (b64.length > 27e6) throw new HttpError(413, "The recording is too long. Keep it under 10 minutes.");
+      const lang = /^(ta|en|hi|te|ml|kn)$/.test(body.lang || "") ? body.lang : "";
+      const mime = String(body.mime || "audio/webm").split(";")[0];
+      const prompt = "Doctor's clinical dictation in India, Tamil and English mixed. Medical terms: hypertension, diabetes, tenderness, guarding, laparoscopic cholecystectomy, paracetamol.";
+      let text = "";
+      if (env.OPENAI_API_KEY) {
+        const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const fd = new FormData();
+        fd.append("file", new Blob([bin], { type: mime }), "dictation." + (/mp4|m4a|aac/.test(mime) ? "m4a" : /ogg/.test(mime) ? "ogg" : /wav/.test(mime) ? "wav" : /mpeg|mp3/.test(mime) ? "mp3" : "webm"));
+        fd.append("model", env.OPENAI_TRANSCRIBE_MODEL || "whisper-1");
+        fd.append("prompt", prompt);
+        if (lang) fd.append("language", lang);
+        const r = await fetch("https://api.openai.com/v1/audio/transcriptions", { method: "POST", headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}` }, body: fd });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new HttpError(502, d?.error?.message || "Transcription failed");
+        text = d.text || "";
+      } else if (env.AI) {
+        try {
+          const out = await env.AI.run("@cf/openai/whisper-large-v3-turbo", { audio: b64, initial_prompt: prompt, ...(lang ? { language: lang } : {}) });
+          text = out?.text || "";
+        } catch (e) { throw new HttpError(502, "Transcription failed: " + String(e?.message || e)); }
+      } else throw new HttpError(503, "Voice needs OPENAI_API_KEY or the Workers AI binding");
+      if (!text.trim()) throw new HttpError(422, "No speech was heard in the recording");
+      return json({ text: text.trim() });
+    }
+
     case "/api/ai/series": {
       const me = await requireUser(env, body.session, ["doctor"]);
       await rateLimit(env, request, "aiseries", 30, 60);
@@ -3926,13 +3960,13 @@ function drawChart(){
  '<h4>Vitals <button data-go="monitor" title="Add vitals">+</button></h4><div class="vit">'+[["temp","Body temp","°F"],["pulse","Pulse","/min"],["bp","Blood pressure",""],["rr","Resp. rate","/min"],["spo2","SpO₂","%"],["height","Height","cm"],["weight","Weight","kg"],["bmi","BMI",""]].map(([k,l,u])=>'<span>'+l+'</span><b class="'+(hi(k,vit[k])?"hi":"")+'">'+(vit[k]?esc(vit[k])+(u?" "+u:""):"–")+'</b>').join("")+'</div>'+
  '<h4>Allergy <button data-flag="allergy" title="Edit allergy">+</button></h4><p style="color:'+(C.flags.allergy?"var(--red)":"inherit")+'">'+esc(C.flags.allergy||"–")+'</p>'+
  '<h4>Remarks <button data-flag="remarks" title="Edit remarks">+</button></h4><p>'+esc(C.flags.remarks||"–")+'</p><div style="padding:8px 10px"><button class="btn" onclick="location.hash=\\'\\'">‹ All patients</button></div></aside>';
- const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["home","Home"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"]];
+ const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["voice","Voice note","asmt"],["body","Body diagram","asmt"],["home","Home"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"]];
  $("#app").innerHTML='<div class="chart">'+side+'<section><div class="tabs">'+tabs.map(([k,l,i])=>'<button data-t="'+k+'" class="'+(TAB===k?"on":"")+'">'+ic(i||k)+l+'</button>').join("")+'</div><div id="pane"></div></section></div>';
  $$(".tabs button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;drawChart()});
  $$("[data-go]").forEach(b=>b.onclick=()=>{TAB=b.dataset.go;drawChart()});
  $$("[data-flag]").forEach(b=>b.onclick=async()=>{const k=b.dataset.flag;const pid=p.id||v.patient?.id;if(!pid)return toast("This patient has no Patient ID yet");
   const x=prompt2(k==="allergy"?"Allergies (drugs, food)":"Remarks",C.flags[k],async(val)=>{await api("/api/hmis/flags",{patientId:pid,[k]:val});C.flags[k]=val;drawChart();toast("Saved")})});
- ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,home:paneHome,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests}[TAB])();
+ ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,voice:paneVoice,body:paneBody,home:paneHome,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests}[TAB])();
 }
 function prompt2(title,val,onOk){const m=document.createElement("div");m.className="modal";m.innerHTML='<div><h3 style="margin-top:0">'+esc(title)+'</h3><textarea id="pv" rows="4" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:8px">'+esc(val||"")+'</textarea><div class="acts" style="margin-top:10px"><button class="btn" id="pc">Cancel</button><button class="btn p" id="po">Save</button></div></div>';
  document.body.appendChild(m);$("#pc",m).onclick=()=>m.remove();$("#po",m).onclick=async()=>{try{await onOk($("#pv",m).value);m.remove()}catch(e){toast(e.message)}}}
@@ -4186,7 +4220,7 @@ async function paneMeds(){
  '<label class="f">Advice (one per line)<textarea id="adv" rows="3">'+esc((rx.advice||[]).join("\\n"))+'</textarea></label><div class="fr"><label class="f">Review date<input type="date" id="rvd" value="'+esc(rx.review||"")+'"></label><label class="f">Review note<input id="rvn" value="'+esc(rx.reviewNote||"")+'"></label></div>'+
  '<div class="acts"><button class="btn" id="pr">Print</button><button class="btn" id="dr">Save draft</button><button class="btn p" id="snd">Finish & send to pharmacy</button></div></div></div>';
  const read=()=>{rx.items=$$("#rb tr").map(tr=>{const o={};$$("[data-k]",tr).forEach(x=>o[x.dataset.k]=x.value.trim());return o}).filter(i=>i.generic);rx.dx=$("#dx").value.trim();rx.advice=$("#adv").value.split("\\n").map(x=>x.trim()).filter(Boolean);rx.review=$("#rvd").value;rx.reviewNote=$("#rvn").value.trim();return rx};
- const redraw=()=>{$("#rb").innerHTML=rx.items.map(row).join("");$$("[data-del]").forEach(b=>b.onclick=()=>{read();rx.items.splice(+b.dataset.del,1);redraw()});$$('#rb input[data-k=generic]').forEach(x=>x.onchange=()=>{read();redraw()})};
+ const redraw=()=>{$("#rb").innerHTML=rx.items.map(row).join("");$$("[data-del]").forEach(b=>b.onclick=()=>{read();rx.items.splice(+b.dataset.del,1);redraw()});$$('#rb input[data-k=generic]').forEach(x=>x.onchange=()=>{read();setTimeout(redraw)})};
  redraw();
  $("#add").onclick=()=>{read();rx.items.push({form:"Tab",dose:"1 tab",frequency:"1-0-1",timing:"After food",duration:"5 days"});redraw();$$('#rb input[data-k=generic]').slice(-1)[0].focus()};
  const save=async(send)=>{read();if(send&&!rx.items.length)return toast("Add at least one medicine");
@@ -4629,6 +4663,69 @@ paneMeds=async function(){await _paneMeds();const pane=$("#pane"),pb=$(".panel .
  const add=$("#add");add&&add.addEventListener("click",()=>setTimeout(draw,50));
  // warn before sending a prescription with a major problem
  const snd=$("#snd");if(snd){const orig=snd.onclick;snd.onclick=()=>{const m=drugCheck(items(),ctx).filter(x=>x.sev==="Major");if(m.length&&!confirm("Drug safety found "+m.length+" major problem(s):\\n\\n"+m.map(x=>"• "+x.msg).join("\\n")+"\\n\\nSend to the pharmacy anyway?"))return;orig()}}};
+
+// ---------- body diagram: tap to mark pain, swelling, wound, scar and more ----------
+const BMT=[["Pain / tenderness","#d93025","●"],["Swelling / mass","#7b1fa2","◆"],["Wound / ulcer","#e65100","■"],["Scar","#455a64","✕"],["Rash / skin lesion","#c2185b","✱"],["Burn","#ff6f00","▲"],["Fracture / deformity","#1565c0","⬟"],["Incision / drain site","#00796b","✚"],["Numbness","#6d4c41","○"],["Other","#37474f","★"]];
+const BODY_SVG=(view)=>'<g fill="#eef4f5" stroke="#7a9599" stroke-width="1.6"><circle cx="100" cy="34" r="24"/><rect x="90" y="56" width="20" height="16" rx="4"/><path d="M58 74 Q100 64 142 74 L146 150 Q140 200 136 236 L140 266 Q100 280 60 266 L64 236 Q60 200 54 150 Z"/><path d="M58 76 L36 120 L28 186 L20 248 L32 252 L44 190 L56 140 Z"/><path d="M142 76 L164 120 L172 186 L180 248 L168 252 L156 190 L144 140 Z"/><path d="M62 268 L98 274 L96 340 L92 400 L76 414 L70 400 L68 340 Z"/><path d="M138 268 L102 274 L104 340 L108 400 L124 414 L130 400 L132 340 Z"/></g>'+
+ (view==="front"?'<g stroke="#b6c8cb" stroke-dasharray="3 3" fill="none"><path d="M62 150 H138 M62 185 H138 M62 220 H138 M83 150 V262 M117 150 V262"/><circle cx="100" cy="203" r="2.5" fill="#b6c8cb"/><path d="M84 100 Q92 112 100 100 Q108 112 116 100"/></g><text x="34" y="96" font-size="10" fill="#7a9599">R</text><text x="160" y="96" font-size="10" fill="#7a9599">L</text>':'<g stroke="#b6c8cb" stroke-dasharray="3 3" fill="none"><path d="M100 74 V262 M70 110 Q84 130 96 110 M130 110 Q116 130 104 110 M70 268 Q100 300 130 268"/></g><text x="34" y="96" font-size="10" fill="#7a9599">L</text><text x="160" y="96" font-size="10" fill="#7a9599">R</text>')+
+ '<text x="100" y="428" text-anchor="middle" font-size="12" fill="#45595c" font-weight="600">'+(view==="front"?"Front":"Back")+'</text>';
+function bodyRegion(view,x,y){const front=view==="front",right=front?x<100:x>100,S=right?"Right ":"Left ";
+ if(y<58)return front?"Head / face":"Back of head";if(y<74)return front?"Neck (front)":"Back of neck";
+ const inTorso=x>=56&&x<=144&&y<268;
+ if(!inTorso&&y<258)return S+(y<150?"upper arm":y<195?"forearm":"hand / wrist");
+ if(y>=268||(!inTorso&&y>=258)){if(y<300&&front&&x>=62&&x<=138)return S+"groin / inguinal region";if(y<300&&!front)return S+"gluteal region";return S+(y<345?"thigh":y<365?"knee":y<400?"leg":"ankle / foot")}
+ if(front){if(y<150)return (S+"chest")+(y<92?" (infraclavicular)":"");const c=x<83?0:x<=117?1:2,r=y<185?0:y<220?1:2;const N=[["Right hypochondrium","Epigastrium","Left hypochondrium"],["Right lumbar","Umbilical region","Left lumbar"],["Right iliac fossa","Hypogastrium (suprapubic)","Left iliac fossa"]];return N[r][c]+(y>=250&&c!==1?" / inguinal":"")}
+ if(y<150)return S+(Math.abs(x-100)<12?"upper back (spine)":"scapular region");if(y<220)return S+(Math.abs(x-100)<12?"lower thoracic spine":"loin / renal angle");return Math.abs(x-100)<14?"Lumbosacral spine":S+"lumbar region"}
+let BMK=null,BMP=null;
+function paneBody(){const v=C.visit;if(!BMK||BMK.vid!==v.id)BMK={vid:v.id,L:JSON.parse(JSON.stringify(v.bodyMap||[]))};BMP=null;
+ $("#pane").innerHTML='<div class="grid2" style="grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)"><div class="panel"><h3>Body diagram <small>Tap where the finding is</small></h3><div class="pb"><div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px" id="bmt">'+BMT.map(([n,c,s],i)=>'<button class="btn" data-i="'+i+'" style="padding:4px 9px;font-size:12px'+(i===0?";outline:2px solid "+c:"")+'"><span style="color:'+c+'">'+s+'</span> '+esc(n)+'</button>').join("")+'</div><div style="display:flex;gap:8px;justify-content:center">'+["front","back"].map(w=>'<svg data-v="'+w+'" viewBox="0 0 200 436" style="width:48%;max-width:260px;cursor:crosshair;touch-action:manipulation;background:#fff;border:1px solid var(--line);border-radius:10px">'+BODY_SVG(w)+'<g class="mk"></g></svg>').join("")+'</div><div id="bmf"></div></div></div>'+
+ '<div class="panel"><h3>Marked findings <small id="bmn"></small></h3><div class="pb"><div id="bml"></div><div class="acts"><button class="btn" id="bmpr">Print</button><button class="btn p" id="bmsv">Save diagram</button></div></div></div></div>';
+ let type=0;$$("#bmt button").forEach(b=>b.onclick=()=>{type=+b.dataset.i;$$("#bmt button").forEach(x=>x.style.outline="");b.style.outline="2px solid "+BMT[type][1]});
+ const draw=()=>{$$("svg[data-v]").forEach(s=>{const w=s.dataset.v;$(".mk",s).innerHTML=BMK.L.map((m,i)=>m.view!==w?"":'<g><circle cx="'+m.x+'" cy="'+m.y+'" r="'+(m.size==="Large"?11:m.size==="Small"?5:8)+'" fill="'+BMT[m.t][1]+'" fill-opacity=".28" stroke="'+BMT[m.t][1]+'" stroke-width="2"/><text x="'+m.x+'" y="'+(m.y+3.5)+'" text-anchor="middle" font-size="10" font-weight="700" fill="'+BMT[m.t][1]+'">'+(i+1)+'</text></g>').join("")+(BMP&&BMP.view===w?'<circle cx="'+BMP.x+'" cy="'+BMP.y+'" r="9" fill="none" stroke="#000" stroke-dasharray="3 2"/>':"")});
+  $("#bmn").textContent=BMK.L.length?BMK.L.length+" marked":"";
+  $("#bml").innerHTML=BMK.L.length?'<table><tbody>'+BMK.L.map((m,i)=>'<tr><td><b style="color:'+BMT[m.t][1]+'">'+(i+1)+'</b></td><td><b>'+esc(BMT[m.t][0])+'</b> · '+esc(m.region)+(m.size?' · '+esc(m.size):"")+(m.note?'<br><small>'+esc(m.note)+'</small>':"")+'</td><td><button class="btn" data-del="'+i+'" style="padding:2px 8px">✕</button></td></tr>').join("")+'</tbody></table>':'<div class="empty">Nothing marked yet.</div>';
+  $$("#bml [data-del]").forEach(b=>b.onclick=()=>{BMK.L.splice(+b.dataset.del,1);draw()})};
+ $$("svg[data-v]").forEach(s=>s.onclick=(e)=>{const pt=s.createSVGPoint();pt.x=e.clientX;pt.y=e.clientY;const q=pt.matrixTransform(s.getScreenCTM().inverse());const x=Math.round(q.x),y=Math.round(q.y);if(y>420)return;
+  BMP={view:s.dataset.v,x,y};const reg=bodyRegion(BMP.view,x,y);draw();
+  $("#bmf").innerHTML='<div style="border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:10px"><b style="color:'+BMT[type][1]+'">'+esc(BMT[type][0])+'</b><div class="fr">'+fld("region","Site",{v:reg})+fld("size","Size",{opts:["","Small","Medium","Large"]})+'</div>'+fld("note","Details (size in cm, character, tenderness, discharge…)",{rows:2})+'<div class="acts"><button class="btn" id="bmx">Cancel</button><button class="btn p" id="bma">Add mark</button></div></div>';
+  $("#bmx").onclick=()=>{BMP=null;$("#bmf").innerHTML="";draw()};
+  $("#bma").onclick=()=>{const f=readForm($("#bmf"));BMK.L.push({view:BMP.view,x:BMP.x,y:BMP.y,t:type,region:f.region||reg,size:f.size||"",note:f.note||""});BMP=null;$("#bmf").innerHTML="";draw()}});
+ draw();
+ $("#bmsv").onclick=async()=>{try{await api("/api/doctor/visit/save",{id:v.id,patch:{bodyMap:BMK.L}});v.bodyMap=JSON.parse(JSON.stringify(BMK.L));toast("Body diagram saved")}catch(e){toast(e.message)}};
+ $("#bmpr").onclick=()=>{const p=C.patient||v.patient||{};const svgs=$$("svg[data-v]").map(s=>s.outerHTML.replace(/style="[^"]*"/,'style="width:48%"')).join("");modal('<div class="rep"><h2>Body diagram</h2><p><b>'+esc(p.name||"")+'</b> · '+esc(p.id||"")+' · '+new Date().toLocaleDateString("en-GB")+'</p><div style="display:flex;gap:8px">'+svgs+'</div><ol>'+BMK.L.map(m=>'<li><b>'+esc(BMT[m.t][0])+'</b>: '+esc(m.region)+(m.size?", "+esc(m.size):"")+(m.note?" · "+esc(m.note):"")+'</li>').join("")+'</ol></div>')}}
+function bodyText(v){return (v.bodyMap||[]).map((m,i)=>(i+1)+". "+BMT[m.t][0]+" at "+m.region+(m.size?" ("+m.size+")":"")+(m.note?": "+m.note:"")).join("; ")}
+
+// ---------- voice to case sheet: speak, transcribe (Tamil, English and more), AI structures the note ----------
+let VREC=null,VFILL=null;
+function paneVoice(){const v=C.visit,t=TPL[TP],keys=[...t.f,...t.f2];
+ $("#pane").innerHTML='<div class="panel"><h3>Voice to case sheet <small>Speak the history and examination; AI writes the note</small></h3><div class="pb"><div class="fr"><label class="f">Language spoken<select id="vl"><option value="">Auto (Tamil / English mixed)</option><option value="ta">Tamil</option><option value="en">English</option><option value="hi">Hindi</option><option value="te">Telugu</option><option value="ml">Malayalam</option><option value="kn">Kannada</option></select></label><label class="f">Note template<select id="vt">'+Object.keys(TPL).map(k=>'<option'+(k===TP?" selected":"")+'>'+esc(k)+'</option>').join("")+'</select></label></div>'+
+ '<div style="display:flex;gap:10px;align-items:center;margin:8px 0"><button class="btn p" id="vr" style="font-size:16px;padding:10px 18px">🎙 Start recording</button><span id="vtm" style="font-variant-numeric:tabular-nums;color:var(--muted)"></span><span style="flex:1"></span><label class="btn" style="cursor:pointer">Upload audio<input type="file" id="vu" accept="audio/*" style="display:none"></label></div>'+
+ '<p style="font-size:12px;color:var(--muted);margin:0 0 8px">Tip: say the patient\\'s complaints, history, examination findings, diagnosis and plan in any order. Up to 10 minutes. The recording is sent to the AI service for transcription; it is not stored.</p>'+
+ '<label class="f">Transcript (you can correct it)<textarea id="vtx" rows="7" placeholder="The transcript appears here. You can also type or paste dictation.">'+esc(v.voice&&v.voice.text||"")+'</textarea></label><div class="acts"><button class="btn p" id="vs">Make case sheet with AI</button></div><div id="vo"></div></div></div>';
+ $("#vt").onchange=e=>{TP=e.target.value};
+ const tick=()=>{if(!VREC)return;const s=Math.round((Date.now()-VREC.t0)/1000);$("#vtm")&&($("#vtm").textContent="● "+Math.floor(s/60)+":"+String(s%60).padStart(2,"0"));if(s>=600)stop();else VREC.tm=setTimeout(tick,500)};
+ const send=async(blob)=>{$("#vtm").textContent="Transcribing…";try{const b64=await new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(String(r.result).split(",")[1]||"");r.onerror=()=>no(new Error("Could not read the audio"));r.readAsDataURL(blob)});const j=await api("/api/ai/transcribe",{audio:b64,mime:blob.type||"audio/webm",lang:$("#vl").value,visitId:v.id});const tx=$("#vtx");tx.value=(tx.value.trim()?tx.value.trim()+"\\n":"")+j.text;$("#vtm").textContent="Done · "+j.text.split(/\\s+/).length+" words"}catch(e){$("#vtm").textContent="";toast(e.message)}};
+ const stop=()=>{if(!VREC)return;clearTimeout(VREC.tm);VREC.mr.stop();VREC.stream.getTracks().forEach(x=>x.stop());$("#vr").textContent="🎙 Start recording"};
+ $("#vr").onclick=async()=>{if(VREC){stop();return}
+  if(!navigator.mediaDevices||!window.MediaRecorder)return toast("Recording is not supported here. Upload an audio file instead.");
+  try{const stream=await navigator.mediaDevices.getUserMedia({audio:true});const mime=["audio/webm;codecs=opus","audio/webm","audio/mp4","audio/ogg"].find(m=>MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(m))||"";const mr=new MediaRecorder(stream,mime?{mimeType:mime,audioBitsPerSecond:24000}:{}),ch=[];
+   mr.ondataavailable=e=>e.data.size&&ch.push(e.data);mr.onstop=()=>{const blob=new Blob(ch,{type:mr.mimeType||"audio/webm"});VREC=null;send(blob)};mr.start(1000);VREC={mr,stream,t0:Date.now()};$("#vr").textContent="■ Stop and transcribe";tick()}catch(e){toast("Microphone permission is needed: "+e.message)}};
+ $("#vu").onchange=e=>{const f=e.target.files[0];if(!f)return;if(f.size>20e6)return toast("Audio file is too large (max 20 MB)");send(f)};
+ $("#vs").onclick=async()=>{const tx=$("#vtx").value.trim();if(tx.length<20)return toast("Record or type the dictation first");const b=$("#vs");b.disabled=true;b.textContent="Writing the case sheet…";const t=TPL[TP],ks=[...t.f,...t.f2],p=C.patient||v.patient||{};
+  try{const j=await aiJson("You are a medical scribe for a doctor in India. Turn the doctor's dictation (may mix Tamil and English, may be out of order) into a clean case sheet in English. Do not invent anything that was not said; leave a field empty if not mentioned. Patient: "+(p.age||"?")+" y "+(p.sex||"")+".\\nDictation:\\n"+tx.slice(0,12000)+"\\n\\nReply ONLY JSON: {\\"fields\\":{"+ks.map(([k,l])=>JSON.stringify(k)+":\\"\\"").join(",")+"},\\"fieldLabels\\":"+JSON.stringify(Object.fromEntries(ks.map(([k,l])=>[k,l])))+",\\"checks\\":[\\"exact checklist items that were said, from: "+t.ck.map(([g,it])=>it.join("|")).join("|").slice(0,1500)+"\\"],\\"vitals\\":{\\"temp\\":\\"\\",\\"pulse\\":\\"\\",\\"bp\\":\\"\\",\\"rr\\":\\"\\",\\"spo2\\":\\"\\",\\"weight\\":\\"\\",\\"rbs\\":\\"\\"},\\"diagnosis\\":\\"\\",\\"medicines\\":[{\\"form\\":\\"Tab\\",\\"generic\\":\\"\\",\\"strength\\":\\"\\",\\"dose\\":\\"\\",\\"frequency\\":\\"1-0-1\\",\\"timing\\":\\"After food\\",\\"duration\\":\\"5 days\\"}],\\"investigations\\":[\\"\\"],\\"advice\\":[\\"\\"],\\"reviewInDays\\":0}");
+   delete j.fieldLabels;VFILL=j;await api("/api/doctor/visit/save",{id:v.id,patch:{voice:{text:tx,at:Date.now()}}}).catch(()=>{});v.voice={text:tx};
+   const vit=Object.entries(j.vitals||{}).filter(([,x])=>x),meds=(j.medicines||[]).filter(m=>m.generic);
+   $("#vo").innerHTML='<div class="aibox"><small>AI case sheet · check before saving</small>'+ks.filter(([k])=>j.fields&&j.fields[k]).map(([k,l])=>'<p><b>'+esc(l)+':</b> '+esc(j.fields[k])+'</p>').join("")+(vit.length?'<p><b>Vitals:</b> '+esc(vit.map(([k,x])=>k+" "+x).join(", "))+'</p>':"")+(j.diagnosis?'<p><b>Diagnosis:</b> '+esc(j.diagnosis)+'</p>':"")+(meds.length?'<p><b>Medicines:</b> '+esc(meds.map(m=>[m.form,m.generic,m.strength,m.dose,m.frequency,m.duration].filter(Boolean).join(" ")).join("; "))+'</p>':"")+((j.investigations||[]).filter(Boolean).length?'<p><b>Investigations said:</b> '+esc(j.investigations.filter(Boolean).join(", "))+'</p>':"")+
+    '<div class="acts"><button class="btn p" id="vfa">Put into Assessment</button>'+(vit.length?'<button class="btn" id="vfv">Save vitals</button>':"")+(meds.length||j.diagnosis?'<button class="btn" id="vfm">Add to prescription</button>':"")+'</div></div>';
+   $("#vfa").onclick=()=>{TAB="asmt";drawChart()};
+   $("#vfv")&&($("#vfv").onclick=async()=>{try{await api("/api/hmis/vitals",{visitId:v.id,vitals:Object.fromEntries(vit),note:"From voice dictation"});toast("Vitals saved")}catch(e){toast(e.message)}});
+   $("#vfm")&&($("#vfm").onclick=()=>addToRx(meds,(j.advice||[]).filter(Boolean),+j.reviewInDays||0,"",j.diagnosis||""))}catch(e){toast(e.message)}
+  b.disabled=false;b.textContent="Make case sheet with AI"}}
+const _paneAssessment=paneAssessment;
+paneAssessment=function(){_paneAssessment();if(!VFILL)return;const j=VFILL;VFILL=null;let n=0;
+ Object.entries(j.fields||{}).forEach(([k,x])=>{const t=$('#pane textarea[name="'+k+'"]');if(t&&x){t.value=t.value.trim()&&!t.value.includes(x)?t.value.trim()+"\\n"+x:x;n++}});
+ (j.checks||[]).forEach(c=>{const i=$$('#pane input[data-g]').find(x=>x.value.toLowerCase()===String(c).toLowerCase());if(i){i.checked=true;const d=i.closest("details");d&&d.dispatchEvent(new Event("change"))}});
+ const icd=$("#icd");if(icd&&j.diagnosis&&!icd.value)icd.value=j.diagnosis;toast(n+" section(s) filled from dictation. Check, then Save note.")};
 
 // ================= menu, notifications, modules =================
 let PLANF=null;

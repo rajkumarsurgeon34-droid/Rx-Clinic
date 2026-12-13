@@ -103,6 +103,12 @@ fun HmisWebScreen(vm: CallViewModel, start: String = "", onTools: () -> Unit, on
                         override fun onPageFinished(view: WebView, url: String?) { view.evaluateJavascript(BRIDGE_JS, null) }
                     }
                     webChromeClient = object : WebChromeClient() {
+                        // Voice note: let our own HMIS page use the microphone (the app already asks for RECORD_AUDIO).
+                        override fun onPermissionRequest(request: android.webkit.PermissionRequest) {
+                            val ours = request.origin?.host == host
+                            val audio = request.resources.filter { it == android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE }.toTypedArray()
+                            if (ours && audio.isNotEmpty()) request.grant(audio) else request.deny()
+                        }
                         override fun onShowFileChooser(view: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
                             pending?.onReceiveValue(null); pending = cb
                             runCatching { pick.launch(arrayOf("image/*", "application/pdf")) }.onFailure { pending?.onReceiveValue(null); pending = null }
