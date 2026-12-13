@@ -278,6 +278,28 @@ function normAadhaar(v) {
   return n;
 }
 
+// Health card ID: a stable, unique, non-guessable ID per hospital, made from the Aadhaar (keyed hash) or, without
+// Aadhaar, the mobile number and name. The same Aadhaar always gets the same card ID; it cannot be turned back into the Aadhaar.
+const CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+async function makeCardId(env, p) {
+  const basis = p.aadhaarKey ? "a:" + p.aadhaarKey : "p:" + (p.phone || "") + ":" + String(p.name || "").toLowerCase().replace(/[^a-z]/g, "") + ":" + (p.created || "");
+  for (let salt = 0; salt < 6; salt++) {
+    const h = await hmac(secret(env), "card:" + basis + (salt ? ":" + salt : ""));
+    let c = ""; for (let i = 0; i < 8; i++) c += CROCK[h[i] % 32];
+    let sum = 0; for (const ch of c) sum = (sum * 7 + CROCK.indexOf(ch)) % 32;
+    const id = "RXH-" + c.slice(0, 4) + "-" + c.slice(4) + CROCK[sum];
+    const clash = (await listDocs(env, "patients", "json_extract(data, '$.card') = ?", [id])).filter((x) => x.aadhaarKey !== p.aadhaarKey || !p.aadhaarKey);
+    if (!clash.length) return id;
+  }
+  throw new HttpError(500, "Could not make a health card ID");
+}
+async function ensureCard(env, id, p) { if (!p.card) { p.card = await makeCardId(env, p); await putDoc(env, "patients", id, p); } return p.card; }
+// ABHA (Ayushman Bharat Health Account): 14-digit number shown as XX-XXXX-XXXX-XXXX, and an ABHA address like name@abdm.
+function validAbha(v) { const d = String(v || "").replace(/\D/g, ""); if (!d) return ""; if (d.length !== 14) throw new HttpError(400, "ABHA number has 14 digits"); return d.slice(0, 2) + "-" + d.slice(2, 6) + "-" + d.slice(6, 10) + "-" + d.slice(10); }
+function validAbhaAddr(v) { const a = String(v || "").trim().toLowerCase(); if (!a) return ""; const x = a.includes("@") ? a : a + "@abdm"; if (!/^[a-z0-9._]{4,32}@(abdm|sbx)$/.test(x)) throw new HttpError(400, "ABHA address looks like name@abdm"); return x; }
+function maskEmail(e) { const [a, b] = String(e || "").split("@"); return b ? a.slice(0, 2) + "***@" + b : ""; }
+function validEmail(e) { e = String(e || "").trim().toLowerCase(); if (e && !/^[^\s@]{1,64}@[^\s@]{1,190}\.[a-z]{2,}$/.test(e)) throw new HttpError(400, "That email address does not look right"); return e; }
+
 async function nextPatientId(env) {
   const r = await (await db(env)).prepare("INSERT INTO settings (k, v) VALUES ('patient_seq', '100001') ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1 RETURNING v").first();
   return "RX" + r.v;
@@ -285,7 +307,7 @@ async function nextPatientId(env) {
 
 function publicPatient(id, p) {
   return { id, name: p.name, age: p.age || "", sex: p.sex || "", phone: p.phone || "", aadhaar: p.aadhaarLast4 ? "XXXX XXXX " + p.aadhaarLast4 : "",
-    address: p.address || "", hasLogin: !!p.passHash, created: p.created || 0 };
+    address: p.address || "", hasLogin: !!p.passHash, created: p.created || 0, card: p.card || "", email: p.email || "", abha: p.abha || "", abhaAddress: p.abhaAddress || "" };
 }
 
 async function patientByAadhaar(env, n) {
@@ -310,7 +332,9 @@ async function createPatient(env, b, createdBy, password) {
     name, age: clean(b.age, 3), sex: clean(b.sex, 10), phone, address: clean(b.address, 200),
     aadhaarKey: aadhaar ? await aadhaarKey(env, aadhaar) : "", aadhaarLast4: aadhaar ? aadhaar.slice(-4) : "",
     passHash: password ? await hashPassword(validPassword(password)) : "", ver: 0, active: true, created: Date.now(), createdBy,
+    email: validEmail(b.email), abha: validAbha(b.abha), abhaAddress: validAbhaAddr(b.abhaAddress),
   };
+  p.card = await makeCardId(env, p);
   await putDoc(env, "patients", id, p);
   return { id, p };
 }
@@ -319,6 +343,9 @@ async function createPatient(env, b, createdBy, password) {
 async function patientsForLogin(env, login) {
   const t = String(login || "").trim().toUpperCase().replace(/\s/g, "");
   if (/^RX\d{6,}$/.test(t)) { const p = await getDoc(env, "patients", t); return p ? [Object.assign({ id: t }, p)] : []; }
+  const cm = t.replace(/-/g, "").match(/^RXH([0-9A-Z]{9})$/);
+  if (cm) return listDocs(env, "patients", "json_extract(data, '$.card') = ?", ["RXH-" + cm[1].slice(0, 4) + "-" + cm[1].slice(4)]);
+  if (/^[^@\s]+@[^@\s]+$/.test(String(login || "").trim())) return listDocs(env, "patients", "json_extract(data, '$.email') = ?", [String(login).trim().toLowerCase()]);
   const d = t.replace(/\D/g, "");
   if (d.length === 12) { const p = validAadhaar(d) ? await patientByAadhaar(env, d) : null; return p ? [p] : []; }
   if (d.length >= 10) return listDocs(env, "patients", "json_extract(data, '$.phone') = ?", [d.slice(-10)]);
@@ -495,7 +522,7 @@ function publicBot(cfg) {
   return "<style>" + PUBLIC_BOT_CSS + "</style><script>window.RXBOT=" + JSON.stringify(cfg).replace(/</g, "\\u003c") + ";" + PUBLIC_BOT_JS + "</script>";
 }
 function siteBotSystem() {
-  return `You are SRK Bot on the website of Rx Clinic, hospital and clinic software made by ShazVerse Technologies (Bangalore; shazverse.com; contact@shazverse.com). Answer visitors' questions about Rx Clinic: what it does, plans, the free trial and how to get started. Facts you may use:
+  return `You are SRK Bot on the website of Rx Clinic, hospital and clinic software made by ShazVerse Technologies (Bangalore; shazverse.com). Answer visitors' questions about Rx Clinic: what it does, plans, the free trial and how to get started. Facts you may use:
 - For private practices and clinics, hospitals, pharmacies, and labs and diagnostics. Android app plus web portal, one login for both.
 - Features: AI voice check-in in English, Tamil, Hindi, Telugu, Kannada and Malayalam with an English case sheet for the doctor; system-wise chief complaints; AI diagnosis support (differential and provisional diagnosis, investigations, results analysis, each with reasons); smart prescriptions (dose, timing, duration, advice, review date, checks pharmacy stock); appointments with clinic QR code and queues; built-in video teleconsult; unique Patient IDs linked to mobile or Aadhaar; out-patient, in-patient (wards, beds, discharge bill), OT, emergency with triage, laboratory, diagnostics (USG, CT, MRI, PET-CT, X-ray), pharmacy, general store, medical records with ICD-10 coding and birth and death registers, automated billing (cash, UPI, card, insurance), insurance desk (PM-JAY, CMCHIS), home care, mobile medical units and camps, reminders and follow-ups, reports and analytics, patient portal, SRK Bot AI assistant and hospital staff chat.
 - Plans, all ₹1,000 per doctor login per month plus GST; pay yearly and get 2 months free; every plan starts with a 30-day free trial: Bronze (solo clinic, 1 doctor, OPD), Silver (2-4 doctors, OPD + inpatient), Gold (5-20 doctors, full hospital, home care, mobile unit, insurance), Platinum (21+ doctors, OT, multi-speciality).
@@ -687,6 +714,27 @@ const CALL_TEXT = {
   ml: { msg: (n, c, d, dt) => `നമസ്കാരം ${n}. ഇത് ${c} ആണ്. നിങ്ങളുടെ റിവ്യൂ സന്ദർശനം ${dt} ന് ആണ്. നിങ്ങൾ വരുമെങ്കിൽ 1 അമർത്തുക. മറ്റൊരു തീയതി വേണമെങ്കിൽ 2 അമർത്തുക. വീണ്ടും കേൾക്കാൻ 3 അമർത്തുക.`, yes: "നന്ദി. അപ്പോൾ കാണാം.", no: "നന്ദി. മറ്റൊരു തീയതിക്കായി ഞങ്ങളുടെ ജീവനക്കാർ നിങ്ങളെ വിളിക്കും.", none: "മറുപടി ലഭിച്ചില്ല. സഹായം വേണമെങ്കിൽ ക്ലിനിക്കിനെ വിളിക്കുക. നന്ദി." },
 };
 const twilioReady = (env) => !!(env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN && env.TWILIO_FROM);
+
+// Sends a one-time code. SMS: MSG91 (DLT template, best for India) or Twilio. WhatsApp: an approved
+// "authentication" template (WHATSAPP_OTP_TEMPLATE), else plain text. Email: Resend (RESEND_API_KEY, EMAIL_FROM).
+async function sendCode(env, channel, to, text, code, clinic) {
+  let r;
+  if (channel === "email") {
+    r = await fetch("https://api.resend.com/emails", { method: "POST", headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({ from: env.EMAIL_FROM, to: [to], subject: `${code} is your ${clinic} code`, text,
+        html: `<div style="font:16px system-ui;max-width:420px"><p>Your code to see your reports at <b>${clinic.replace(/[<>&]/g, "")}</b>:</p><p style="font:700 32px ui-monospace,monospace;letter-spacing:6px;color:#0f5f6b">${code}</p><p style="color:#5b6f73">Valid for 10 minutes. Do not share it with anyone, including hospital staff.</p></div>` }) });
+  } else if (channel === "whatsapp") {
+    const tpl = env.WHATSAPP_OTP_TEMPLATE;
+    const msg = tpl ? { type: "template", template: { name: tpl, language: { code: env.WHATSAPP_OTP_LANG || "en" }, components: [{ type: "body", parameters: [{ type: "text", text: code }] }, { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: code }] }] } } : { type: "text", text: { body: text } };
+    r = await fetch(`https://graph.facebook.com/v20.0/${env.WHATSAPP_PHONE_ID}/messages`, { method: "POST", headers: { authorization: `Bearer ${env.WHATSAPP_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ messaging_product: "whatsapp", to: "91" + to, ...msg }) });
+  } else if (env.MSG91_AUTHKEY) {
+    r = await fetch("https://control.msg91.com/api/v5/otp?" + new URLSearchParams({ template_id: env.MSG91_TEMPLATE_ID || "", mobile: "91" + to, otp: code }), { method: "POST", headers: { authkey: env.MSG91_AUTHKEY, "content-type": "application/json" }, body: "{}" });
+  } else {
+    r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Messages.json`, { method: "POST", headers: { authorization: "Basic " + btoa(env.TWILIO_ACCOUNT_SID + ":" + env.TWILIO_AUTH_TOKEN), "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ To: "+91" + to, From: env.TWILIO_FROM, Body: text }) });
+  }
+  if (!r.ok) throw new HttpError(502, "Could not send the code right now. Try another way or ask the desk.");
+}
 const publicUrl = (env) => String(env.PUBLIC_URL || "https://rx-clinic.rajkumarsurgeon34.workers.dev").replace(/\/+$/, "");
 const xml = (t) => String(t ?? "").replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" }[c]));
 async function voiceKey(env, id) { return b64url(await hmac(secret(env), "voice:" + id)).slice(0, 24); }
@@ -1365,6 +1413,8 @@ async function handle(request, env) {
       try { await db(env); database = true; } catch { /* reported below */ }
       return json({ ok: true, service: "rx-clinic", database, video: liveKitReady(env), ai: !!(env.ANTHROPIC_API_KEY || env.OPENAI_API_KEY || env.AI), files: env.FILES ? "r2" : "d1", aiProvider: env.ANTHROPIC_API_KEY ? "claude" : env.OPENAI_API_KEY ? "openai" : env.AI ? "cloudflare-workers-ai" : "none", freeFallback: !!env.AI });
     }
+    if (path === "/icon.svg") return new Response(BRAND_MARK.replace('width="30" height="30" ', 'xmlns="http://www.w3.org/2000/svg" '), { headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=604800" } });
+    if (path === "/qr.js") return new Response(QR_JS, { headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=604800" } });
     if (path === "/login" || path === "/portal" || path === "/terms" || path === "/hmis" || path === "/me") {
       const page = path === "/login" ? loginPage : path === "/portal" ? portalPage : path === "/hmis" ? hmisPage : path === "/me" ? mePage : termsPage;
       return new Response(page(), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
@@ -1582,8 +1632,79 @@ async function handle(request, env) {
       return json({ patient: publicPatient(p.id, p), session: await makeSession(env, "patient", p.id, p.ver || 0, 24 * 30) });
     }
 
+    case "/api/abdm/status": {
+      // ABDM (Ayushman Bharat Digital Mission) readiness. Live linking (ABHA verify, care contexts, consent) needs the
+      // hospital to be registered with NHA; until then ABHA numbers are recorded and printed only.
+      await requireUser(env, body.session, ["admin", "doctor", "staff"]);
+      const ready = !!(env.ABDM_CLIENT_ID && env.ABDM_CLIENT_SECRET);
+      let gateway = "";
+      if (ready) {
+        try {
+          const r = await fetch((env.ABDM_GATEWAY || "https://dev.abdm.gov.in/gateway") + "/v0.5/sessions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ clientId: env.ABDM_CLIENT_ID, clientSecret: env.ABDM_CLIENT_SECRET }) });
+          gateway = r.ok ? "connected" : "rejected (" + r.status + ")";
+        } catch (e) { gateway = "unreachable"; }
+      }
+      const n = (await D.prepare("SELECT COUNT(*) AS n FROM docs WHERE coll = 'patients' AND json_extract(data, '$.abha') <> ''").first())?.n || 0;
+      return json({ ready, gateway, facilityId: env.ABDM_HFR_ID || "", patientsWithAbha: n });
+    }
+
+    case "/api/patient/otp/send": {
+      // One-time code to the patient's mobile (SMS or WhatsApp) or email, so reports stay private without a password.
+      await rateLimit(env, request, "potp", 8, 15);
+      const login = String(body.login || "").trim();
+      const found = (await patientsForLogin(env, login)).filter((p) => p.active !== false);
+      const channel = ["sms", "whatsapp", "email"].includes(body.channel) ? body.channel : "sms";
+      const ready = { sms: twilioReady(env) || !!env.MSG91_AUTHKEY, whatsapp: !!(env.WHATSAPP_TOKEN && env.WHATSAPP_PHONE_ID), email: !!(env.RESEND_API_KEY && env.EMAIL_FROM) };
+      if (!ready[channel]) throw new HttpError(503, channel === "email" ? "Email codes are not set up at this hospital yet. Use mobile, or ask the desk." : channel === "whatsapp" ? "WhatsApp codes are not set up at this hospital yet." : "SMS codes are not set up at this hospital yet. Try WhatsApp or email.");
+      const key = "otp:" + b64url(await hmac(secret(env), "otp:" + login.toUpperCase().replace(/[\s-]/g, "")));
+      // Same reply whether or not the patient exists, so the form cannot be used to find out who is registered.
+      const generic = { sent: true, to: channel === "email" ? "your registered email" : "your registered mobile" };
+      if (!found.length) return json(generic);
+      const phone = found[0].phone, email = found.find((p) => p.email)?.email || "";
+      if (channel === "email" ? !email : !phone) throw new HttpError(400, channel === "email" ? "No email is registered for this patient. Use mobile, or add an email at the desk." : "No mobile number is registered for this patient.");
+      const code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+      const c = clinicInfo ? await clinicInfo(env).catch(() => ({})) : {};
+      const text = `${code} is your ${c.name || "Rx Clinic"} code to see your reports. It is valid for 10 minutes. Do not share it with anyone.`;
+      await sendCode(env, channel, channel === "email" ? email : phone, text, code, c.name || "Rx Clinic");
+      await putDoc(env, "otp", key, { hash: b64url(await hmac(secret(env), "code:" + code)), exp: Date.now() + 10 * 60000, tries: 0 });
+      return json({ sent: true, to: channel === "email" ? maskEmail(email) : "XXXXXX" + String(phone).slice(-4) });
+    }
+
+    case "/api/patient/otp/verify": {
+      await rateLimit(env, request, "potpv", 30, 15);
+      const login = String(body.login || "").trim();
+      const key = "otp:" + b64url(await hmac(secret(env), "otp:" + login.toUpperCase().replace(/[\s-]/g, "")));
+      const o = await getDoc(env, "otp", key);
+      if (!o || o.exp < Date.now()) throw new HttpError(401, "The code has expired. Ask for a new one.");
+      if (o.tries >= 5) throw new HttpError(429, "Too many wrong codes. Ask for a new one.");
+      if (b64url(await hmac(secret(env), "code:" + String(body.code || "").trim())) !== o.hash) { o.tries++; await putDoc(env, "otp", key, o); throw new HttpError(401, "Wrong code"); }
+      const found = (await patientsForLogin(env, login)).filter((p) => p.active !== false);
+      if (found.length > 1 && !body.pick) return json({ choose: found.map((p) => ({ id: p.id, name: p.name, age: p.age || "", sex: p.sex || "" })) });
+      const p = body.pick ? found.find((x) => x.id === String(body.pick)) : found[0];
+      if (!p) throw new HttpError(404, "Patient not found");
+      await D.prepare("DELETE FROM docs WHERE coll = 'otp' AND id = ?").bind(key).run();
+      await ensureCard(env, p.id, p);
+      return json({ patient: publicPatient(p.id, p), session: await makeSession(env, "patient", p.id, p.ver || 0, 24 * 7) });
+    }
+
+    case "/api/patient/reports": {
+      // Every report of this patient: lab and radiology results, and uploaded report files (PDFs, images, PACS).
+      const s = await requirePatient(env, body.session);
+      await ensureCard(env, s.uid, s.user);
+      const visits = await listDocs(env, "visits", "json_extract(data, '$.patient.id') = ?", [s.uid]);
+      const ids = visits.map((v) => v.id);
+      const orders = [];
+      for (const v of visits) for (const o of await listDocs(env, "orders", "json_extract(data, '$.visitId') = ?", [v.id])) if (o.status === "reported") orders.push({ id: o.id, test: o.test, modality: o.modality || "Lab", date: o.date, result: o.result || "", impression: o.impression || "", at: o.reportedAt || 0 });
+      const ad = await listDocs(env, "admissions", "json_extract(data, '$.patient.id') = ?", [s.uid]);
+      for (const a of ad) for (const o of await listDocs(env, "orders", "json_extract(data, '$.visitId') = ?", ["ip:" + a.id])) if (o.status === "reported") orders.push({ id: o.id, test: o.test, modality: o.modality || "Lab", date: o.date, result: o.result || "", impression: o.impression || "", at: o.reportedAt || 0 });
+      const files = (await D.prepare("SELECT id, json_extract(data, '$.name') AS name, json_extract(data, '$.type') AS type, json_extract(data, '$.at') AS at FROM docs WHERE coll = 'files' AND json_extract(data, '$.patientId') = ?").bind(s.uid).all()).results || [];
+      const dis = ad.filter((a) => a.dischargeSummary && a.dischargeSummary.final).map((a) => ({ no: a.no, admitted: a.admittedAt || 0, discharged: a.dischargedAt || 0, fields: a.dischargeSummary.fields || {} }));
+      return json({ card: s.user.card, orders: orders.sort((a, b) => b.at - a.at), files: files.sort((a, b) => b.at - a.at), discharges: dis, visits: ids.length });
+    }
+
     case "/api/patient/me": {
       const s = await requirePatient(env, body.session);
+      if (!s.user.card) await ensureCard(env, s.uid, s.user);
       const appts = (await D.prepare("SELECT * FROM appointments WHERE patient_id = ? OR (patient_id IS NULL AND phone = ? AND lower(name) = lower(?)) ORDER BY date DESC, time DESC LIMIT 30")
         .bind(s.uid, s.user.phone || "-", s.user.name).all()).results || [];
       const bills = (await listDocs(env, "bills", "json_extract(data, '$.patient.id') = ?", [s.uid])).filter((b) => b.status !== "cancelled")
@@ -1605,6 +1726,9 @@ async function handle(request, env) {
         if (old && old.id !== s.uid) throw new HttpError(409, "This Aadhaar number is already linked to another Patient ID");
         p.aadhaarKey = await aadhaarKey(env, n); p.aadhaarLast4 = n.slice(-4);
       }
+      if ("email" in body) p.email = validEmail(body.email);
+      if ("abha" in body) p.abha = validAbha(body.abha);
+      if ("abhaAddress" in body) p.abhaAddress = validAbhaAddr(body.abhaAddress);
       if (!p.phone && !p.aadhaarKey) throw new HttpError(400, "Keep a mobile number or an Aadhaar number");
       await putDoc(env, "patients", s.uid, p);
       return json({ patient: publicPatient(s.uid, p) });
@@ -1657,7 +1781,11 @@ async function handle(request, env) {
         if (old && old.id !== id) throw new HttpError(409, `This Aadhaar number is already registered as ${old.id}`);
         p.aadhaarKey = await aadhaarKey(env, n); p.aadhaarLast4 = n.slice(-4);
       }
+      if ("email" in x) p.email = validEmail(x.email);
+      if ("abha" in x) p.abha = validAbha(x.abha);
+      if ("abhaAddress" in x) p.abhaAddress = validAbhaAddr(x.abhaAddress);
       if (x.password) { p.passHash = await hashPassword(validPassword(x.password)); p.ver = (p.ver || 0) + 1; }
+      if (!p.card) p.card = await makeCardId(env, p);
       await putDoc(env, "patients", id, p);
       return json({ patient: publicPatient(id, p) });
     }
@@ -2583,6 +2711,82 @@ async function handle(request, env) {
         }, rows, today });
     }
 
+    case "/api/hmis/timeline": {
+      // Everything about one patient in date order, plus trend series for common values.
+      await requireUser(env, body.session, ["doctor", "staff"]);
+      const pid = String(body.patientId || "").toUpperCase();
+      const p = await getDoc(env, "patients", pid);
+      if (!p) throw new HttpError(404, "Patient not found");
+      const ev = [], series = {};
+      const push = (k, t, v, f) => { if (!isFinite(v) || !t) return; (series[k] = series[k] || []).push({ t, v: Math.round(v * 100) / 100, f: !!f }); };
+      const MAP = { hb: "hb", fbs: "sugar", rbs: "sugar", ppbs: "sugar", hba1c: "hba1c", creat: "creat", tsh: "tsh", plt: "platelet", platelet: "platelet" };
+      const addLabs = (text, t, sex) => { for (const x of parseLabText(text)) { const c = compareLab(x.test, x.value, x.unit, sex); const k = MAP[c.ref]; if (k) push(k, t, (c.std ?? parseFloat(c.value)), c.flag && c.flag !== "normal"); } };
+      const visits = await listDocs(env, "visits", "json_extract(data, '$.patient.id') = ?", [pid]);
+      for (const v of visits) {
+        const t = v.createdAt || Date.parse(v.date) || 0;
+        ev.push({ kind: "visit", t, title: visitSummary(v.id, v).complaint || "OPD visit", text: [v.rx?.dx && "Diagnosis: " + v.rx.dx, v.doctor?.name].filter(Boolean).join(" · "), go: "v-" + v.id });
+        if (v.rx?.items?.length) ev.push({ kind: "rx", t: t + 1, title: v.rx.items.length + " medicine" + (v.rx.items.length > 1 ? "s" : ""), text: v.rx.items.map((i) => [i.generic, i.strength, i.frequency, i.duration].filter(Boolean).join(" ")).join("\n"), go: "v-" + v.id });
+        for (const l of v.vitalsLog || []) { const x = l.vitals || {}; push("weight", l.at, parseFloat(x.weight)); const sb = parseInt(String(x.bp || "").split("/")[0]); if (sb) push("sbp", l.at, sb, sb >= 140 || sb < 90); if (x.rbs) push("sugar", l.at, parseFloat(x.rbs), +x.rbs > 200); }
+        const tv = v.triage?.vitals || {}; if (!v.vitalsLog?.length) { push("weight", t, parseFloat(tv.weight)); const sb = parseInt(String(tv.bp || "").split("/")[0]); if (sb) push("sbp", t, sb, sb >= 140 || sb < 90); }
+        for (const o of await listDocs(env, "orders", "json_extract(data, '$.visitId') = ?", [v.id])) if (o.status === "reported") {
+          const at = o.reportedAt || t;
+          const img = o.modality && !/^lab$/i.test(o.modality);
+          const flags = img ? [] : parseLabText(o.result).map((x) => compareLab(x.test, x.value, x.unit, p.sex)).filter((c) => c.flag && c.flag !== "normal");
+          ev.push({ kind: img ? "img" : "lab", t: at, title: o.test, text: (o.impression ? "Impression: " + o.impression : flags.length ? flags.map((c) => (c.name || c.test) + " " + c.value + " (" + c.flag + ")").join(", ") : String(o.result || "").slice(0, 160)), flag: flags.some((c) => c.flag === "critical"), go: "v-" + v.id });
+          if (!img) addLabs(o.result, at, p.sex);
+        }
+        for (const m of v.labManual || []) addLabs(m.test + " " + m.value + " " + (m.unit || ""), m.at, p.sex);
+      }
+      for (const a of await listDocs(env, "admissions", "json_extract(data, '$.patient.id') = ?", [pid])) {
+        const ds = a.dischargeSummary?.fields || {};
+        ev.push({ kind: "ip", t: a.admittedAt || 0, title: "Admitted " + (a.no || ""), text: [a.reason, a.dischargedAt && "Discharged " + new Date(a.dischargedAt).toLocaleDateString("en-GB"), ds["Final diagnosis"] && "Final diagnosis: " + ds["Final diagnosis"]].filter(Boolean).join(" · "), go: "ip-" + a.id });
+        for (const o of await listDocs(env, "orders", "json_extract(data, '$.visitId') = ?", ["ip:" + a.id])) if (o.status === "reported") { ev.push({ kind: o.modality && !/^lab$/i.test(o.modality) ? "img" : "lab", t: o.reportedAt || a.admittedAt, title: o.test, text: o.impression || String(o.result || "").slice(0, 160), go: "ip-" + a.id }); addLabs(o.result, o.reportedAt || a.admittedAt, p.sex); }
+      }
+      for (const r of await listDocs(env, "requests", "json_extract(data, '$.type') = 'surgery' AND json_extract(data, '$.patient.id') = ?", [pid])) {
+        const n = r.ot?.opnote || {};
+        ev.push({ kind: "ot", t: r.ot?.outAt || Date.parse(r.date) || r.created || 0, title: n.procedure || r.fields?.procedure || "Operation", text: [r.ot?.status || r.status, n.findings && "Findings: " + n.findings].filter(Boolean).join(" · "), go: "ot-" + r.id });
+      }
+      const fr = (await D.prepare("SELECT id, json_extract(data, '$.name') AS name, json_extract(data, '$.at') AS at, json_extract(data, '$.aiRead') AS ai FROM docs WHERE coll = 'files' AND json_extract(data, '$.patientId') = ?").bind(pid).all()).results || [];
+      for (const f of fr) { let ai = null; try { ai = typeof f.ai === "string" ? JSON.parse(f.ai) : f.ai; } catch {} ev.push({ kind: "file", t: f.at || 0, title: f.name || "Report", text: ai?.result?.impression || ai?.result?.summary || "" }); for (const x of ai?.result?.findings || []) { const c = compareLab(x.test, x.value, x.unit, p.sex); const k = MAP[c.ref]; if (k) push(k, f.at, (c.std ?? parseFloat(c.value)), c.flag && c.flag !== "normal"); } }
+      for (const k in series) series[k].sort((a, b) => a.t - b.t);
+      return json({ events: ev.filter((e) => e.t).sort((a, b) => b.t - a.t).slice(0, 400), series });
+    }
+
+    case "/api/hmis/today": {
+      // The doctor's "Today": who is waiting, critical results, reports pending, reviews due, theatre list and inpatients to watch.
+      const me = await requireUser(env, body.session, ["doctor", "staff", "billing"]);
+      const { date } = clinicNow(env);
+      const visits = await listDocs(env, "visits", "json_extract(data, '$.date') = ?", [date]);
+      const orders = await listDocs(env, "orders", "json_extract(data, '$.date') >= ?", [new Date(Date.now() - 2 * 864e5 + 330 * 60000).toISOString().slice(0, 10)]);
+      const critical = [];
+      for (const o of orders) if (o.status === "reported" && o.result) {
+        const sex = o.patient?.sex || "";
+        const flags = parseLabText(o.result).map((x) => compareLab(x.test, x.value, x.unit, sex)).filter((c) => c.flag === "critical");
+        const q = compareQual(o.test, o.result);
+        if (flags.length || (q && q.flag === "positive" && /culture|cbnaat|genexpert|ns1|malaria|hiv|hbsag|troponin/i.test(o.test))) critical.push({ visitId: o.visitId, patient: o.patient, test: o.test, at: o.reportedAt || 0, items: flags.map((c) => (c.name || c.test) + " " + c.value + (c.unit ? " " + c.unit : "")).concat(q && !flags.length ? [o.test + ": " + String(o.result).slice(0, 60)] : []) });
+      }
+      const pending = orders.filter((o) => o.status !== "reported" && o.status !== "cancelled" && (o.orderedAt || 0) < Date.now() - 2 * 3600e3).map((o) => ({ visitId: o.visitId, patient: o.patient, test: o.test, at: o.orderedAt || 0 }));
+      const dueRows = await listDocs(env, "visits", "json_extract(data, '$.rx.review') = ?", [date]);
+      const cameToday = new Set(visits.map((v) => v.patient?.id).filter(Boolean));
+      const reviews = dueRows.map((v) => ({ visitId: v.id, patient: v.patient, note: v.rx?.reviewNote || "", dx: v.rx?.dx || "", came: cameToday.has(v.patient?.id) }));
+      const ot = (await listDocs(env, "requests", "json_extract(data, '$.type') = 'surgery'")).filter((r) => (r.ot?.schedule?.date || r.date) === date && !["cancelled"].includes(r.ot?.status || r.status))
+        .map((r) => ({ id: r.id, patient: r.patient, procedure: r.fields?.procedure || "", time: r.ot?.schedule?.time || r.fields?.time || "", status: r.ot?.status || r.status || "booked", surgeon: r.fields?.surgeon || "" })).sort((a, b) => String(a.time).localeCompare(String(b.time)));
+      const ipWatch = [];
+      for (const a of await listDocs(env, "admissions", "json_extract(data, '$.status') = 'admitted'")) {
+        const v = (a.vitalsLog || []).slice(-1)[0]?.vitals || {};
+        const why = [];
+        if (+v.temp >= 100.4) why.push("Temp " + v.temp);
+        if (+v.spo2 && +v.spo2 < 94) why.push("SpO₂ " + v.spo2);
+        if (+v.pulse > 110) why.push("Pulse " + v.pulse);
+        const sx = (await listDocs(env, "requests", "json_extract(data, '$.type') = 'surgery' AND json_extract(data, '$.patient.id') = ?", [a.patient?.id || ""])).filter((r) => r.ot?.pod?.length).map((r) => r.ot.pod.slice(-1)[0]);
+        for (const d of sx) { if (/Haemorrhagic|Bilious|Purulent|Feculent/.test(d.drainType || "")) why.push("POD " + d.day + " drain " + d.drainType); if (/Gaping|Discharge|Erythema/.test(d.wound || "")) why.push("Wound: " + d.wound); }
+        ipWatch.push({ id: a.id, no: a.no, patient: a.patient, bed: [a.ward, a.bed].filter(Boolean).join(" "), day: Math.max(1, Math.ceil((Date.now() - a.admittedAt) / 864e5)), why });
+      }
+      const waiting = visits.filter((v) => ["waiting", "consult"].includes(v.status || "waiting")).sort((x, y) => (y.urgent ? 1 : 0) - (x.urgent ? 1 : 0) || (x.createdAt || 0) - (y.createdAt || 0))
+        .map((v) => ({ visitId: v.id, patient: v.patient, token: v.token, urgent: !!v.urgent, at: v.createdAt || 0, complaint: visitSummary(v.id, v).complaint }));
+      return json({ date, me: me.user.name, waiting, seen: visits.length - waiting.length, critical: critical.sort((a, b) => b.at - a.at).slice(0, 20), pending: pending.slice(0, 30), reviews, ot, ip: ipWatch.sort((a, b) => b.why.length - a.why.length) });
+    }
+
     case "/api/hmis/chart": {
       await requireUser(env, body.session, ["doctor", "staff"]);
       const id = String(body.visitId || "");
@@ -3412,7 +3616,7 @@ export { allSlots, makeSession, requireStaff, issueToken, clinicNow, validAadhaa
 // Booking page opened from the clinic QR code. Plain HTML, no app needed.
 function bookingPage(c) {
   const esc = (x) => String(x || "").replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Book an appointment · ${esc(c.name)}</title>
 <style>
 :root{--bg:#f4f7f6;--card:#fff;--fg:#14201f;--muted:#5a6b68;--line:#d6e0dd;--teal:#0e6a64;--soft:#dfeeeb;--red:#b3261e}
@@ -3458,17 +3662,21 @@ catch(err){$("err").textContent=err.message}finally{$("go").disabled=false}};
 // ---------- web sign-in and portal ----------
 // Same look as the app's sign-in screen. Works in any browser and inside the app (WebView).
 
+// ---------- one visual identity: the Rx Clinic mark, colours and type, shared by every page and print ----------
+const BRAND = { teal: "#0f5f6b", deep: "#0a434b", coral: "#ff6f61", mint: "#2bb3a3" };
+const BRAND_MARK = '<svg viewBox="0 0 64 64" width="30" height="30" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#0f5f6b"/><text x="31" y="45" text-anchor="middle" font-family="Georgia,serif" font-weight="700" font-size="38" fill="#fff">℞</text><circle cx="50" cy="15" r="6" fill="#ff6f61"/></svg>';
+const BRAND_HEAD = '<link rel="icon" href="/icon.svg" type="image/svg+xml"><meta name="theme-color" content="#0f5f6b">';
 const WEB_CSS = `
-:root{--bg:#eef3f2;--card:#fff;--fg:#14201f;--muted:#5a6b68;--line:#cfdcd9;--teal:#0e6a64;--teal2:#0a524d;--soft:#e3efed;--red:#b3261e;--rose:#c95c5c;--band:#eef1f1}
+:root{--bg:#eef3f2;--card:#fff;--fg:#14201f;--muted:#5a6b68;--line:#cfdcd9;--teal:#0f5f6b;--teal2:#0a434b;--coral:#ff6f61;--soft:#e3efed;--red:#b3261e;--rose:#c95c5c;--band:#eef1f1}
 @media(prefers-color-scheme:dark){:root{--bg:#0d1514;--card:#16211f;--fg:#e6efed;--muted:#9db0ac;--line:#2b3b38;--teal:#5fc2b8;--teal2:#7fd3c9;--soft:#1b3330;--red:#f2867f;--rose:#d27272;--band:#1b2826}}
 *{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 "Segoe UI",Roboto,system-ui,-apple-system,sans-serif}
 a{color:var(--teal)}button{font:inherit;cursor:pointer}:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
 .logo{display:flex;align-items:center;justify-content:center;gap:10px;font:700 40px/1 Georgia,"Times New Roman",serif;color:var(--teal);letter-spacing:-.5px}
-.logo .rx{color:var(--red);font-size:46px}.logo small{display:block;font:600 11px/1 system-ui;letter-spacing:.32em;color:var(--muted);text-transform:uppercase;margin-top:6px;text-align:center}
+.logo .rx{color:var(--coral);font-size:46px}.logo small{display:block;font:600 11px/1 system-ui;letter-spacing:.32em;color:var(--muted);text-transform:uppercase;margin-top:6px;text-align:center}
 `;
 
 function loginPage() {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Sign in · Rx Clinic</title><style>${WEB_CSS}
 .wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:28px max(16px,env(safe-area-inset-left))}
 .card{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;box-shadow:0 18px 40px -28px rgba(10,40,36,.45)}
@@ -3547,7 +3755,7 @@ $("f").onsubmit=async(e)=>{e.preventDefault();$("err").textContent="";$("go").di
 }
 
 function portalPage() {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Rx Clinic</title><style>${WEB_CSS}
 header{background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2}
 .bar{max-width:1080px;margin:0 auto;display:flex;align-items:center;gap:14px;padding:12px max(16px,env(safe-area-inset-left))}
@@ -3613,7 +3821,7 @@ const list=(rows,empty)=>'<div class="list">'+(rows.length?rows.join(""):'<div c
 }
 
 function termsPage() {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Terms · Rx Clinic</title>
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1"><title>Terms · Rx Clinic</title>
 <style>${WEB_CSS}main{max-width:720px;margin:0 auto;padding:28px 18px 48px}h1{font:600 28px Georgia,serif}li{margin-bottom:8px}</style></head><body><main>
 <div class="logo" style="justify-content:flex-start"><span class="rx">℞</span>Rx Clinic</div><h1>Terms of use</h1>
 <ol>
@@ -3688,7 +3896,7 @@ function landingPage() {
     ["Gold", "5–20 doctors · full hospital · home care, mobile unit, insurance", "₹1,000", "per doctor login / month"],
     ["Platinum", "21+ doctors · OT · multi-speciality", "₹1,000", "per doctor login / month"],
   ];
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Rx Clinic · AI hospital and clinic software</title>
 <meta name="description" content="AI hospital and clinic management software for India: voice check-in in Tamil, Hindi and English, AI diagnosis support, prescriptions, teleconsult, lab, diagnostics, pharmacy, inpatient, OT, billing and insurance.">
 <style>
@@ -3810,7 +4018,7 @@ f.onsubmit=async(e)=>{e.preventDefault();m.className="msg";m.textContent="";b.di
 
 // ---------- HMIS web: doctor's dashboard and patient chart (/hmis) ----------
 function hmisPage() {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Rx Clinic HMIS</title><style>
 :root{--top:#0f5f6b;--top2:#0b4c56;--bg:#f3f6f7;--card:#fff;--fg:#17242a;--muted:#5d6d74;--line:#dbe4e7;--head:#1d6f86;--accent:#0e8a7d;--soft:#e6f2f1;--red:#c0392b;--amber:#b7791f;--green:#23855a;--banner:#f6c343;
 --t1:#ece9fb;--t1i:#5b4fcf;--t2:#fbe8f1;--t2i:#c2457f;--t3:#e2f4ec;--t3i:#23855a;--t4:#e0f3f8;--t4i:#1d7f9b;--t5:#fde7e5;--t5i:#c0392b}
@@ -3884,8 +4092,25 @@ label.f{display:grid;gap:4px;font-size:12px;color:var(--muted);font-weight:600}l
 @media(max-width:1000px){.tiles{grid-template-columns:repeat(3,minmax(0,1fr))}.grid2{grid-template-columns:1fr}}
 @media(max-width:760px){.chart{grid-template-columns:1fr}.side{position:static}.side dl{grid-template-columns:1fr 1fr}.vit{grid-template-columns:auto 1fr auto 1fr}.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.top input{display:none}.logo small{display:none}}
 @media print{.top,.tabs,.side,.acts,.btn,.sub{display:none!important}.chart{display:block}body{background:#fff}}
+
+.logo svg{flex:none;border-radius:8px;box-shadow:0 0 0 1px rgba(255,255,255,.25)}
+/* dark theme */
+html[data-theme=dark]{color-scheme:dark;--top:#0a3a41;--top2:#082f35;--bg:#0e1517;--card:#162124;--fg:#e3ecee;--muted:#9fb2b6;--line:#2a3a3e;--head:#2b8aa3;--accent:#3cc2b2;--soft:#1b3134;--red:#f08a7f;--amber:#e9b25a;--green:#5fcf98;--banner:#8a6d1c;
+ --t1:#272347;--t1i:#a99ff2;--t2:#3a2230;--t2i:#f09cc1;--t3:#183327;--t3i:#6fd4a0;--t4:#173039;--t4i:#6cc9e3;--t5:#3b2220;--t5i:#f2928a}
+html[data-theme=dark] input,html[data-theme=dark] select,html[data-theme=dark] textarea{background:#0f191b;border-color:var(--line);color:var(--fg)}
+html[data-theme=dark] [style*="background:#fff"],html[data-theme=dark] [style*="background:#f"],html[data-theme=dark] [style*="background:#e"]{background:var(--card)!important}
+html[data-theme=dark] svg[data-v]{background:#0f191b!important}html[data-theme=dark] svg[data-v] g:first-child{fill:#1d2b2e}
+html[data-theme=dark] .aibox{background:#13283a!important;border-color:#24496a!important}html[data-theme=dark] table tr:nth-child(even) td{background:transparent}
+html[data-theme=dark] .modal>div{background:var(--card);color:var(--fg)}html[data-theme=dark] img{opacity:.92}
+html[data-theme=dark] .nav,html[data-theme=dark] .side h4,html[data-theme=dark] .panel th,html[data-theme=dark] label.f input,html[data-theme=dark] label.f select,html[data-theme=dark] label.f textarea,html[data-theme=dark] .slots button,html[data-theme=dark] .days button,html[data-theme=dark] #srkp .bm.bot,html[data-theme=dark] .btn{background:var(--card);color:var(--fg)}
+html[data-theme=dark] .side h4{background:#1b282b}html[data-theme=dark] tr.r:hover td{background:#1b2a2d}html[data-theme=dark] .sysg button b{background:var(--bg)}
+html[data-theme=dark] .pill.red{background:#3b2220}html[data-theme=dark] .pill.amb{background:#3a2e16}html[data-theme=dark] .pill.grn{background:#183327}html[data-theme=dark] .pill.gry{background:#24302f}html[data-theme=dark] .prog{background:#2a3a3e}
+html[data-theme=dark] .btn.p{background:var(--accent);color:#06201d}html[data-theme=dark] .chip,html[data-theme=dark] .sub button,html[data-theme=dark] .tabs{background:transparent}html[data-theme=dark] .tile{filter:saturate(.9)}
+/* large text */
+html[data-big] main,html[data-big] .chart,html[data-big] .modal>div{zoom:1.2}html[data-big] .top{font-size:16px}
+@media print{html[data-theme=dark]{--bg:#fff;--card:#fff;--fg:#000;--muted:#444;--line:#ccc}}
 </style></head><body>
-<div class="top"><div class="logo" id="home"><b>℞</b>Rx Clinic<small>HMIS</small></div><input id="q" placeholder="Search patient: name, Patient ID, mobile"><div class="sp"></div>
+<div class="top"><div class="logo" id="home">${BRAND_MARK}<span>Rx Clinic</span><small>HMIS</small></div><button id="thm" title="Light, dark and large text" aria-label="Display: light, dark, large text" style="background:none;border:0;padding:4px 6px;display:grid;place-items:center"><svg viewBox="0 0 24 24" width="20" height="20"><circle cx="12" cy="12" r="9" fill="none" stroke="#fff" stroke-width="2"/><path d="M12 3a9 9 0 0 1 0 18z" fill="#fff"/></svg></button><input id="q" placeholder="Search patient: name, Patient ID, mobile"><div class="sp"></div>
 <div class="u"><b id="me"></b><br><span id="role"></span></div><button id="guard" title="Patient-data guard (OpenMed)">🛡️</button><button id="out">Sign out</button></div>
 <main id="app"><div class="empty">Loading…</div></main>
 <script type="module" src="/openmed/guard.js"></script>
@@ -3955,18 +4180,22 @@ function latestVitals(){const v=C.visit;const log=v.vitalsLog||[];return log.len
 function hi(k,x){const n=parseFloat(x);if(isNaN(n))return false;return (k==="temp"&&n>=99.5)||(k==="pulse"&&(n>100||n<55))||(k==="spo2"&&n<94)||(k==="rr"&&(n>22||n<10))||(k==="rbs"&&n>200)}
 function drawChart(){
  const v=C.visit,p=C.patient||v.patient||{},vit=latestVitals();
- const side='<aside class="side"><div class="ban">'+esc(p.name)+'</div><div class="id"><div class="av">'+esc((p.name||"?").trim()[0]||"?")+'</div><div><b>'+esc(p.id||v.patient?.id||"")+'</b><br><small>'+esc([p.age?p.age+"Y":"",p.sex].filter(Boolean).join(" / "))+'</small><br><span class="pill">'+(C.admission?"IP":"OP")+'</span></div></div>'+
+ const side='<aside class="side"><div class="ban">'+esc(p.name)+'</div><div class="id"><div class="av">'+esc((p.name||"?").trim()[0]||"?")+'</div><div><b>'+esc(p.id||v.patient?.id||"")+'</b>'+(p.card?'<br><small style="font-family:ui-monospace,monospace">'+esc(p.card)+'</small>':"")+'<br><small>'+esc([p.age?p.age+"Y":"",p.sex].filter(Boolean).join(" / "))+'</small><br><span class="pill">'+(C.admission?"IP":"OP")+'</span></div></div>'+
  '<dl><dt>Registration</dt><dd>'+tm(p.created)+'</dd><dt>Encounter</dt><dd>'+tm(v.createdAt)+' · Token '+esc(v.token)+'</dd><dt>Primary consultant</dt><dd>'+esc(v.doctor?.name||ME.name||"")+'</dd><dt>Patient type</dt><dd>'+(C.admission?"Inpatient · "+esc(C.admission.no+" "+C.admission.ward+" "+C.admission.bed):"Outpatient")+'</dd><dt>Visit type</dt><dd>'+(C.history.length>1?"Review":"New")+'</dd><dt>Mobile</dt><dd>'+esc(p.phone||v.patient?.phone||"")+'</dd></dl>'+
  '<h4>Vitals <button data-go="monitor" title="Add vitals">+</button></h4><div class="vit">'+[["temp","Body temp","°F"],["pulse","Pulse","/min"],["bp","Blood pressure",""],["rr","Resp. rate","/min"],["spo2","SpO₂","%"],["height","Height","cm"],["weight","Weight","kg"],["bmi","BMI",""]].map(([k,l,u])=>'<span>'+l+'</span><b class="'+(hi(k,vit[k])?"hi":"")+'">'+(vit[k]?esc(vit[k])+(u?" "+u:""):"–")+'</b>').join("")+'</div>'+
+ '<h4>ABHA <button id="abh" title="Add ABHA">+</button></h4><p style="font-family:ui-monospace,monospace;font-size:12px">'+esc([p.abha,p.abhaAddress].filter(Boolean).join(" · ")||"–")+'</p>'+
  '<h4>Allergy <button data-flag="allergy" title="Edit allergy">+</button></h4><p style="color:'+(C.flags.allergy?"var(--red)":"inherit")+'">'+esc(C.flags.allergy||"–")+'</p>'+
  '<h4>Remarks <button data-flag="remarks" title="Edit remarks">+</button></h4><p>'+esc(C.flags.remarks||"–")+'</p><div style="padding:8px 10px"><button class="btn" onclick="location.hash=\\'\\'">‹ All patients</button></div></aside>';
- const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["voice","Voice note","asmt"],["body","Body diagram","asmt"],["home","Home"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"]];
+ const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["voice","Voice note","asmt"],["body","Body diagram","asmt"],["home","Home"],["tl","Timeline","hist"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"]];
  $("#app").innerHTML='<div class="chart">'+side+'<section><div class="tabs">'+tabs.map(([k,l,i])=>'<button data-t="'+k+'" class="'+(TAB===k?"on":"")+'">'+ic(i||k)+l+'</button>').join("")+'</div><div id="pane"></div></section></div>';
  $$(".tabs button").forEach(b=>b.onclick=()=>{TAB=b.dataset.t;drawChart()});
  $$("[data-go]").forEach(b=>b.onclick=()=>{TAB=b.dataset.go;drawChart()});
+ $("#abh")&&($("#abh").onclick=()=>{const pid=p.id||v.patient?.id;if(!pid)return toast("This patient has no Patient ID yet");
+  modal('<div class="rep"><h2>ABHA</h2><p class="m">Ayushman Bharat Health Account of the patient (from the ABHA card or the ABHA app).</p><label class="f">ABHA number (14 digits)<input id="abn" value="'+esc(p.abha||"")+'" placeholder="91-1234-5678-9012" inputmode="numeric"></label><label class="f">ABHA address<input id="aba" value="'+esc(p.abhaAddress||"")+'" placeholder="name@abdm"></label><button class="btn p" id="abs">Save</button><p class="m" style="margin-top:10px">No ABHA? The patient can create one free at abha.abdm.gov.in or in the ABHA app with Aadhaar and mobile OTP.</p></div>');
+  $("#abs").onclick=async()=>{try{const r=await api("/api/patients/update",{id:pid,patient:{abha:$("#abn").value,abhaAddress:$("#aba").value}});Object.assign(C.patient||{},{abha:r.patient.abha,abhaAddress:r.patient.abhaAddress});$$(".modal").forEach(m=>m.remove());toast("ABHA saved");drawChart()}catch(e){toast(e.message)}}});
  $$("[data-flag]").forEach(b=>b.onclick=async()=>{const k=b.dataset.flag;const pid=p.id||v.patient?.id;if(!pid)return toast("This patient has no Patient ID yet");
   const x=prompt2(k==="allergy"?"Allergies (drugs, food)":"Remarks",C.flags[k],async(val)=>{await api("/api/hmis/flags",{patientId:pid,[k]:val});C.flags[k]=val;drawChart();toast("Saved")})});
- ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,voice:paneVoice,body:paneBody,home:paneHome,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests}[TAB])();
+ ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,voice:paneVoice,body:paneBody,home:paneHome,tl:paneTimeline,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests}[TAB])();
 }
 function prompt2(title,val,onOk){const m=document.createElement("div");m.className="modal";m.innerHTML='<div><h3 style="margin-top:0">'+esc(title)+'</h3><textarea id="pv" rows="4" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:8px">'+esc(val||"")+'</textarea><div class="acts" style="margin-top:10px"><button class="btn" id="pc">Cancel</button><button class="btn p" id="po">Save</button></div></div>';
  document.body.appendChild(m);$("#pc",m).onclick=()=>m.remove();$("#po",m).onclick=async()=>{try{await onOk($("#pv",m).value);m.remove()}catch(e){toast(e.message)}}}
@@ -4726,6 +4955,138 @@ paneAssessment=function(){_paneAssessment();if(!VFILL)return;const j=VFILL;VFILL
  Object.entries(j.fields||{}).forEach(([k,x])=>{const t=$('#pane textarea[name="'+k+'"]');if(t&&x){t.value=t.value.trim()&&!t.value.includes(x)?t.value.trim()+"\\n"+x:x;n++}});
  (j.checks||[]).forEach(c=>{const i=$$('#pane input[data-g]').find(x=>x.value.toLowerCase()===String(c).toLowerCase());if(i){i.checked=true;const d=i.closest("details");d&&d.dispatchEvent(new Event("change"))}});
  const icd=$("#icd");if(icd&&j.diagnosis&&!icd.value)icd.value=j.diagnosis;toast(n+" section(s) filled from dictation. Check, then Save note.")};
+
+// ---------- WhatsApp to patients: prescription, reports ready, discharge summary, health card ----------
+async function clinicName(){return (CLIN&&CLIN.name)||"Rx Clinic"}
+function portalLine(p){return "See your reports and prescriptions securely: "+location.origin+"/me (sign in with "+(p.card?"Health card ID "+p.card:"Patient ID "+(p.id||""))+" and a one-time code)."}
+function waBtn(id,label){const b=document.createElement("button");b.className="btn";b.id=id;b.innerHTML='<span style="color:#25d366">●</span> '+label;return b}
+const _paneMeds2=paneMeds;
+paneMeds=async function(){await _paneMeds2();const acts=$("#pane .acts:last-of-type")||$("#pane .acts");if(!acts||$("#wrx"))return;const b=waBtn("wrx","WhatsApp");acts.insertBefore(b,acts.firstChild);
+ b.onclick=async()=>{const v=C.visit,p=C.patient||v.patient||{},rx=v.rx||{},it=$$("#rb tr").map(tr=>{const o={};$$("[data-k]",tr).forEach(x=>o[x.dataset.k]=x.value.trim());return o}).filter(i=>i.generic);if(!it.length)return toast("Add medicines first");const cn=await clinicName();
+  waSend(p.phone||v.patient?.phone,"*"+cn+"* · Prescription\\n"+p.name+" · "+new Date().toLocaleDateString("en-GB")+"\\n"+(($("#dx")||{}).value?"Diagnosis: "+$("#dx").value+"\\n":"")+"\\n"+it.map((i,n)=>(n+1)+". "+[i.form,i.generic,i.strength].filter(Boolean).join(" ")+" — "+[i.dose,i.frequency,i.timing,i.duration].filter(Boolean).join(", ")+(i.instructions?" ("+i.instructions+")":"")).join("\\n")+(($("#adv")||{}).value?"\\n\\nAdvice:\\n"+$("#adv").value:"")+(($("#rvd")||{}).value?"\\n\\nReview on "+dt($("#rvd").value):"")+"\\n\\n"+portalLine(p))}};
+const _paneResultsWa=paneResults;
+paneResults=function(){_paneResultsWa();const pane=$("#pane");if($("#wrs"))return;const p=C.patient||C.visit.patient||{},done=(C.orders||[]).filter(o=>o.status==="reported");if(!done.length)return;
+ const bar=document.createElement("div");bar.className="acts";bar.style.margin="0 0 10px";const b=waBtn("wrs","Tell patient reports are ready");bar.appendChild(b);pane.insertBefore(bar,pane.firstChild);
+ b.onclick=async()=>{const cn=await clinicName();waSend(p.phone||C.visit.patient?.phone,"*"+cn+"*\\nDear "+p.name+", your reports are ready: "+done.map(o=>o.test).join(", ")+".\\n"+portalLine(p)+"\\nPlease show them to your doctor.")}};
+const _ipDischarge=ipDischarge;
+ipDischarge=function(){_ipDischarge();const a=IPD.admission,acts=$("#pane .acts");if(!acts||$("#wds")||!a.dischargeSummary)return;const b=waBtn("wds","WhatsApp summary");acts.insertBefore(b,acts.firstChild);
+ b.onclick=async()=>{const f=readForm($("#ds")),p=IPD.patient||a.patient||{},cn=await clinicName();waSend(p.phone,"*"+cn+"* · Discharge summary\\n"+p.name+" · "+a.no+"\\n\\nDiagnosis: "+(f["Final diagnosis"]||"")+(f["Procedures done"]?"\\nProcedure: "+f["Procedures done"]:"")+"\\n\\nMedicines:\\n"+(f["Medicines on discharge"]||"")+"\\n\\nAdvice:\\n"+(f["Advice"]||"")+(f["Review"]?"\\n\\nReview: "+f["Review"]:"")+"\\n\\n"+portalLine(p))}};
+
+// ---------- insurance: CMCHIS, PM-JAY, TN elderly scheme and private insurers / TPAs ----------
+// Scheme rules change often; these are a guide (checked Dec 2026). The desk must confirm on the official portal.
+const ELIG_SCHEMES=[
+ {id:"cmchis",name:"CMCHIS (Tamil Nadu)",cover:"₹5 lakh per family per year, floater (an increase to ₹25 lakh was announced in Aug 2026; follow the official order)",check:"https://www.cmchistn.com",help:"1800 425 3993",
+  docs:["CMCHIS card / e-card or family ration card","Aadhaar of the patient","Income certificate from VAO (₹1.2 lakh or less), if no card","Photo of the patient at admission (for pre-auth)","Doctor's notes, investigation reports supporting the diagnosis"],
+  rule:a=>a.tn!=="no"?(a.refugee==="yes"?["yes","Sri Lankan Tamil refugee in a camp: no income limit."]:a.disabled==="yes"?["yes","A differently-abled family member: no income limit."]:a.cmcCard==="yes"?["yes","Has a CMCHIS card / is enrolled."]:a.income!==""&&+a.income<=120000?["likely","Family income ₹"+(+a.income).toLocaleString("en-IN")+" is within ₹1.2 lakh. Needs enrolment (VAO income certificate, ration card) if not enrolled."]:a.income!==""?["no","Family income is above ₹1.2 lakh."]:["check","Ask the family income, ration card and CMCHIS card."]):["no","Only for Tamil Nadu residents (and SL refugees in TN camps)."]},
+ {id:"pmjay",name:"PM-JAY (Ayushman Bharat)",cover:"₹5 lakh per family per year; every person 70+ gets a separate ₹5 lakh (Ayushman Vay Vandana card). In Tamil Nadu PM-JAY runs together with CMCHIS.",check:"https://beneficiary.nha.gov.in",help:"14555",
+  docs:["Ayushman card / Ayushman Vay Vandana card (70+)","Aadhaar (eKYC at the Arogya Mitra desk)","Ration card if asked","Clinical notes and reports for pre-auth"],
+  rule:a=>+a.age>=70?["yes","Age "+a.age+": every citizen 70+ is eligible regardless of income (Vay Vandana card, Aadhaar eKYC)."]:a.pmjayCard==="yes"?["yes","Has an Ayushman card."]:a.secc==="yes"?["likely","Family is in the SECC / PM-JAY list; make the card with Aadhaar eKYC."]:["check","Check the family on the beneficiary portal (Aadhaar / ration card / mobile)."]},
+ {id:"tnelder",name:"CM's Elderly Health Insurance (Tamil Nadu)",cover:"For TN residents 70+ without an income limit: ₹5 lakh per family per year, more for high-cost procedures (announced Aug 2026; confirm the official order)",check:"https://www.cmchistn.com",help:"1800 425 3993",
+  docs:["Aadhaar showing age 70+","Proof of Tamil Nadu residence (ration card / voter ID)","Clinical notes and reports"],
+  rule:a=>a.tn==="no"?["no","Only for Tamil Nadu residents."]:+a.age>=70?["likely","Age "+a.age+", TN resident: check enrolment under the elderly scheme."]:a.age?["no","Only for 70 years and above."]:["check","Enter the age."]},
+ {id:"cghs",name:"CGHS / ECHS / ESI",cover:"Central government staff and pensioners (CGHS), ex-servicemen (ECHS), insured workers (ESI). Only at hospitals empanelled with them.",check:"https://cghs.mohfw.gov.in",help:"1800 208 8900",docs:["CGHS / ECHS card or ESI e-pehchan card","Referral letter from the dispensary / polyclinic (non-emergency)"],
+  rule:a=>a.govt==="yes"?["likely","Check the card and referral; the hospital must be empanelled."]:["no",""]}];
+const INSURERS=["Star Health","Niva Bupa","Care Health","HDFC ERGO","ICICI Lombard","Bajaj General","Tata AIG","Aditya Birla Health","ManipalCigna","SBI General","New India Assurance","United India","Oriental","National Insurance","Reliance General","Universal Sompo","Generali Central","IFFCO Tokio","Cholamandalam MS","Royal Sundaram","Zurich Kotak","Go Digit","Acko","Galaxy Health","Narayana Health Insurance"];
+const TPAS=["Medi Assist","MDIndia","Paramount","FHPL (Family Health Plan)","Health India","Vidal Health","Raksha","Ericson","Heritage Health","Safeway","Genins India","Park Mediclaim","Vision Digital","Good Health","East West","Anyuta","Health Insurance TPA of India"];
+const PRIV_DOCS=["Insurance card / e-card and policy number","Photo ID (Aadhaar / PAN) of the patient and of the proposer","Pre-authorisation form (Part C) signed by the treating doctor and the patient","Doctor's admission notes: complaints with duration, findings, provisional diagnosis, planned treatment, expected stay and cost","Investigation reports supporting the diagnosis","Past history of related illness (for waiting periods and pre-existing disease)","For accidents: MLC / FIR copy if registered","Estimate as per the hospital tariff"];
+function eligibilityUI(mb){mb.innerHTML='<div class="grid2" style="grid-template-columns:minmax(0,1fr) minmax(0,1.3fr)"><div class="panel"><h3>Check eligibility</h3><div class="pb" id="ef"><div class="fr">'+fld("pid","Patient ID, health card or mobile")+'<button class="btn" id="el" style="align-self:end">Find</button></div><div id="ep" class="m" style="margin-bottom:6px"></div><div class="fr">'+fld("age","Age")+fld("tn","Tamil Nadu resident",{opts:["yes","no"]})+'</div><div class="fr">'+fld("income","Family income per year (₹)")+fld("cmcCard","Has CMCHIS card",{opts:["","yes","no"]})+'</div><div class="fr">'+fld("pmjayCard","Has Ayushman card",{opts:["","yes","no"]})+fld("secc","In PM-JAY (SECC) list",{opts:["","yes","no","not known"]})+'</div><div class="fr">'+fld("disabled","Differently-abled family member",{opts:["","yes","no"]})+fld("refugee","SL Tamil refugee in a TN camp",{opts:["","yes","no"]})+'</div><div class="fr">'+fld("govt","CGHS / ECHS / ESI member",{opts:["","yes","no"]})+fld("insurer","Private insurer",{opts:[""].concat(INSURERS)})+'</div><div class="fr">'+fld("tpa","TPA",{opts:[""].concat(TPAS)})+fld("policyNo","Policy / card number")+'</div>'+fld("procedure","Planned treatment / procedure",{ph:"e.g. Laparoscopic cholecystectomy"})+
+ '<div class="acts"><button class="btn p" id="ec">Check</button></div></div></div><div class="panel"><h3>Result <small>confirm on the official portal before admission</small></h3><div class="pb" id="er"><div class="empty">Fill in and press Check.</div></div></div></div>';
+ let P=null;
+ $("#el").onclick=async()=>{try{const f=readForm($("#ef"));P=await findPatient(f.pid);$("#ep").innerHTML='<b>'+esc(P.name)+'</b> · '+esc(P.id)+(P.card?' · '+esc(P.card):"")+' · '+esc([P.age?P.age+" y":"",P.sex].filter(Boolean).join(" "))+(P.aadhaar?' · Aadhaar '+esc(P.aadhaar):' · <span style="color:var(--red)">no Aadhaar on file</span>');$('#ef [name=age]').value=P.age||"";
+  try{const pol=(await api("/api/rec/list",{coll:"policies",where:{patientId:P.id}})).items[0];if(pol){if(pol.insurer)$('#ef [name=insurer]').value=pol.insurer;if(pol.tpa)$('#ef [name=tpa]').value=pol.tpa;$('#ef [name=policyNo]').value=pol.policyNo||"";if(/cmchis/i.test(pol.scheme||""))$('#ef [name=cmcCard]').value="yes";if(/pm-?jay|ayushman/i.test(pol.scheme||""))$('#ef [name=pmjayCard]').value="yes"}}catch{}}catch(e){toast(e.message)}};
+ $("#ec").onclick=()=>{const a=readForm($("#ef"));const col={yes:"var(--green,#1a7f4b)",likely:"#0f5f6b",check:"#b26a00",no:"var(--muted)"},lab={yes:"Eligible",likely:"Likely eligible",check:"Needs checking",no:"Not eligible"};
+  const rows=ELIG_SCHEMES.map(s=>{const [st,why]=s.rule(a);return {s,st,why}}).filter(x=>!(x.s.id==="cghs"&&x.st==="no"));
+  const priv=a.insurer?'<div class="note" style="margin-top:8px"><h5>'+esc(a.insurer)+(a.tpa?' · via '+esc(a.tpa):"")+(a.policyNo?' · '+esc(a.policyNo):"")+'</h5><p>Cashless: send the pre-authorisation through the TPA / insurer portal. Under IRDAI\\'s 2024 master circular insurers should decide cashless requests within 1 hour and the final discharge within 3 hours.</p><p><b>Documents</b></p><ul>'+PRIV_DOCS.map(d=>'<li>'+esc(d)+'</li>').join("")+'</ul><p class="m">Check waiting periods, room-rent limit, co-pay, sub-limits and exclusions in the policy before admission.</p></div>':"";
+  $("#er").innerHTML=rows.map(({s,st,why})=>'<div class="note" style="margin-bottom:8px;border-left:4px solid '+col[st]+'"><h5>'+esc(s.name)+' · <span style="color:'+col[st]+'">'+lab[st]+'</span></h5><p>'+esc(why)+'</p><p class="m">'+esc(s.cover)+'</p>'+(st!=="no"?'<p><b>Bring</b></p><ul>'+s.docs.map(d=>'<li>'+esc(d)+'</li>').join("")+'</ul><p class="m">Confirm at <a href="'+s.check+'" target="_blank" rel="noopener">'+s.check.replace("https://","")+'</a> · helpline '+esc(s.help)+'</p>':"")+'</div>').join("")+priv+
+  '<div class="acts"><button class="btn" id="epa">Draft pre-auth notes with AI</button><button class="btn p" id="esv">Save as patient policy</button></div><div id="epw"></div>';
+  $("#esv").onclick=async()=>{if(!P)return toast("Find the patient first");const best=rows.find(r=>r.st==="yes"||r.st==="likely");const scheme=a.insurer?"Private":best?best.s.name:"";try{await api("/api/rec/save",{coll:"policies",item:{patientId:P.id,patientName:P.name,phone:P.phone,scheme,insurer:a.insurer||(best?best.s.name:""),tpa:a.tpa,policyNo:a.policyNo,sumInsured:0}});toast("Saved to patient policies")}catch(e){toast(e.message)}};
+  $("#epa").onclick=async()=>{if(!P)return toast("Find the patient first");const b=$("#epa");b.disabled=true;b.textContent="Writing…";
+   try{const g=await api("/api/patients/get",{id:P.id});const h=(g.visits||[]).slice(0,3).map(v=>v.date+": "+(v.diagnosis||v.complaint||"")+"; tests: "+(v.reports||[]).filter(r=>r.result).map(r=>r.test+" "+r.result+(r.impression?" ("+r.impression+")":"")).join("; ")).join("\\n");
+    const j=await aiJson("You help a hospital in Tamil Nadu write the clinical part of a cashless pre-authorisation request for "+(a.insurer||rows.filter(r=>r.st!=="no").map(r=>r.s.name).join(" / ")||"insurance")+". Write only what the records support; mark anything missing as [to fill]. Patient "+(a.age||P.age||"?")+" y "+(P.sex||"")+". Planned: "+(a.procedure||"[to fill]")+".\\nRecent records:\\n"+h+"\\nReply ONLY JSON {\\"presentingComplaints\\":\\"\\",\\"duration\\":\\"\\",\\"findings\\":\\"\\",\\"provisionalDiagnosis\\":\\"\\",\\"icd10\\":\\"\\",\\"proposedTreatment\\":\\"\\",\\"justification\\":\\"why admission / surgery is needed now\\",\\"investigationsAttached\\":[\\"\\"],\\"expectedStayDays\\":0,\\"packageHint\\":\\"the likely scheme package name to search for in the package list, not a code or rate\\",\\"missing\\":[\\"\\"]}");
+    const rowsH=[["Presenting complaints",j.presentingComplaints],["Duration",j.duration],["Findings",j.findings],["Provisional diagnosis",j.provisionalDiagnosis+(j.icd10?" ("+j.icd10+")":"")],["Proposed treatment",j.proposedTreatment],["Justification",j.justification],["Investigations attached",(j.investigationsAttached||[]).filter(Boolean).join(", ")],["Expected stay",j.expectedStayDays?j.expectedStayDays+" days":""],["Package to look for",j.packageHint]];
+    $("#epw").innerHTML='<div class="aibox"><small>AI draft · the treating doctor must check and sign</small>'+rowsH.filter(([,x])=>x).map(([k,x])=>'<p><b>'+esc(k)+':</b> '+esc(x)+'</p>').join("")+((j.missing||[]).filter(Boolean).length?'<p style="color:var(--red)"><b>Missing:</b> '+esc(j.missing.filter(Boolean).join("; "))+'</p>':"")+'<button class="btn" id="epc">Copy</button></div>';
+    $("#epc").onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(rowsH.filter(([,x])=>x).map(([k,x])=>k+": "+x).join("\\n"));toast("Copied")}}catch(e){toast(e.message)}b.disabled=false;b.textContent="Draft pre-auth notes with AI"}}}
+const _pageInsurance=pageInsurance;
+pageInsurance=async function(){const T=[["claims","Claims"],["elig","Eligibility check"],["policies","Patient policies"],["corporates","Corporates"]];
+ if(ITB==="elig"){$("#app").innerHTML=shell("Insurance desk",T,ITB);bindTabs(t=>{ITB=t;pageInsurance()});eligibilityUI($("#mb"));return}
+ await _pageInsurance();const sub=$(".sub");if(sub&&!$('[data-tb="elig"]',sub)){const b=document.createElement("button");b.dataset.tb="elig";b.textContent="Eligibility check";const c=$('[data-tb="claims"]',sub);c?c.after(b):sub.appendChild(b);b.onclick=()=>{ITB="elig";pageInsurance()}}};
+
+// ---------- printed prescription and reports: letterhead, Tamil dosing line, QR to the patient's reports ----------
+const TA_TIME={"After food":"சாப்பிட்ட பின்","Before food":"சாப்பிடும் முன்","With food":"சாப்பாட்டுடன்","Empty stomach":"வெறும் வயிற்றில்","At bedtime":"தூங்கும் முன்","As needed":"தேவைப்படும் போது"};
+function taFreq(f){const m=String(f||"").match(/^(\\d+(?:\\.\\d+)?|½)\\s*-\\s*(\\d+(?:\\.\\d+)?|½)\\s*-\\s*(\\d+(?:\\.\\d+)?|½)(?:\\s*-\\s*(\\d+(?:\\.\\d+)?|½))?$/);if(!m)return "";const L=["காலை","மதியம்","இரவு"];const parts=[m[1],m[2],m[3]].map((x,i)=>x!=="0"?L[i]+" "+x:"").filter(Boolean);if(m[4]&&m[4]!=="0")parts.push("இரவு (தூங்கும் முன்) "+m[4]);return parts.join(" · ")}
+function letterhead(o){const c=CLIN||{},d=o.doctor||{},p=o.patient||{};const card=p.card||"",url=location.origin+"/me";
+ return '<!doctype html><html><head><meta charset="utf-8">${BRAND_HEAD}<title>'+esc(o.title)+' · '+esc(p.name||"")+'</title><style>@page{size:A4;margin:12mm 12mm 14mm}*{box-sizing:border-box}body{font:13px/1.45 "Segoe UI",system-ui,sans-serif;color:#13282b;margin:0}'+
+ '.lh{display:flex;gap:14px;align-items:center;border-bottom:3px solid #0f5f6b;padding-bottom:10px}.lg{width:54px;height:54px;border-radius:14px;background:#0f5f6b;color:#fff;display:grid;place-items:center;font:700 30px Georgia,serif}.cn{flex:1}.cn b{font:700 21px Georgia,serif;color:#0f5f6b;display:block}.cn small{color:#4a6366}.dr{text-align:right;font-size:12px}.dr b{font-size:14px}'+
+ '.pt{display:grid;grid-template-columns:repeat(4,auto);gap:4px 18px;background:#f1f7f7;border-radius:8px;padding:8px 12px;margin:10px 0;font-size:12px}.pt span{color:#4a6366}.pt b{color:#13282b}'+
+ 'h2{font:700 15px system-ui;color:#0f5f6b;margin:12px 0 6px;text-transform:uppercase;letter-spacing:.06em}.rx{font:700 28px Georgia,serif;color:#0f5f6b;margin:4px 0}table{border-collapse:collapse;width:100%}th{background:#0f5f6b;color:#fff;font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.04em;padding:6px 8px;text-align:left}td{border-bottom:1px solid #d6e2e4;padding:7px 8px;vertical-align:top}tr:nth-child(even) td{background:#fafcfc}.ta{color:#4a6366;font-size:11.5px}'+
+ '.flag{color:#c62828;font-weight:700}.ft{display:flex;gap:14px;align-items:flex-end;margin-top:22px;border-top:1px solid #d6e2e4;padding-top:10px}.qr svg{width:84px;height:84px}.ft .t{flex:1;font-size:11px;color:#4a6366}.sig{text-align:center;min-width:180px}.sig div{border-top:1px solid #13282b;margin-top:42px;padding-top:4px;font-size:12px}'+
+ '.note{font-size:11px;color:#4a6366;margin-top:8px}@media print{.np{display:none}}@media screen{body{padding:18px;max-width:840px;margin:0 auto;background:#fff}}</style></head><body>'+
+ '<div class="lh"><div class="lg">'+esc((c.name||"Rx")[0])+'</div><div class="cn"><b>'+esc(c.name||"Rx Clinic")+'</b><small>'+esc([c.address,c.phone&&"☎ "+c.phone].filter(Boolean).join(" · "))+'</small></div><div class="dr"><b>'+esc(d.name||"")+'</b><br>'+esc(d.qual||"")+(d.reg?'<br>Reg. No. '+esc(d.reg):"")+'</div></div>'+
+ '<div class="pt"><span>Patient</span><b>'+esc(p.name||"")+'</b><span>Age / Sex</span><b>'+esc([p.age?p.age+" y":"",p.sex].filter(Boolean).join(" / "))+'</b><span>Patient ID</span><b>'+esc(p.id||"")+'</b><span>Date</span><b>'+new Date().toLocaleDateString("en-GB")+'</b>'+(card?'<span>Health card</span><b>'+esc(card)+'</b>':"")+(p.abha?'<span>ABHA</span><b>'+esc(p.abha)+'</b>':"")+(o.extra||"")+'</div>'+o.body+
+ '<div class="ft"><div class="qr" id="qr"></div><div class="t">Scan to see your reports and prescriptions on your phone ('+esc(url.replace(/^https?:\\/\\//,""))+'). Sign in with '+(card?"your health card ID "+esc(card):"your Patient ID")+' and a one-time code.<br>'+esc(o.foot||"")+'</div>'+(o.sign===false?"":'<div class="sig"><div>'+esc(d.name||"Doctor")+'<br>Signature</div></div>')+'</div>'+
+ '<div class="np" style="text-align:center;margin:18px"><button onclick="print()" style="padding:10px 22px;font-size:15px">Print</button></div>'+
+ '<script src="/qr.js"><\\/script><script>try{var q=qrcode(0,"M");q.addData('+JSON.stringify(url+(card?"#c="+card:""))+');q.make();document.getElementById("qr").innerHTML=q.createSvgTag({cellSize:3,margin:0,scalable:true})}catch(e){}setTimeout(function(){print()},400)<\\/script></body></html>'}
+function printDoc(html){const w=window.open("","_blank");if(!w)return toast("Allow pop-ups to print");w.document.open();w.document.write(html);w.document.close()}
+function printRx(rx,p,v){const vit=(v&&v.triage&&v.triage.vitals)||{};const vt=[["bp","BP"],["pulse","Pulse"],["temp","Temp"],["spo2","SpO₂"],["weight","Wt"]].filter(([k])=>vit[k]).map(([k,l])=>l+" "+vit[k]).join(" · ");
+ const body=(vt?'<p style="margin:0 0 4px"><b>Vitals:</b> '+esc(vt)+'</p>':"")+(rx.dx?'<p style="margin:0"><b>Diagnosis:</b> '+esc(rx.dx)+'</p>':"")+(C.flags&&C.flags.allergy?'<p class="flag" style="margin:4px 0 0">Allergy: '+esc(C.flags.allergy)+'</p>':"")+
+ '<div class="rx">℞</div><table><thead><tr><th>#</th><th>Medicine</th><th>Dose</th><th>When</th><th>Days</th></tr></thead><tbody>'+(rx.items||[]).map((i,n)=>'<tr><td>'+(n+1)+'</td><td><b>'+esc([i.form,i.generic,i.strength].filter(Boolean).join(" "))+'</b>'+(i.instructions?'<br><span class="ta">'+esc(i.instructions)+'</span>':"")+'</td><td>'+esc(i.dose||"")+'</td><td>'+esc([i.frequency,i.timing].filter(Boolean).join(", "))+((taFreq(i.frequency)||TA_TIME[i.timing])?'<br><span class="ta">'+esc([taFreq(i.frequency),TA_TIME[i.timing]].filter(Boolean).join(" · "))+'</span>':"")+'</td><td>'+esc(i.duration||"")+'</td></tr>').join("")+'</tbody></table>'+
+ ((rx.advice||[]).length?'<h2>Advice</h2><ul style="margin:0;padding-left:18px">'+rx.advice.map(a=>'<li>'+esc(a)+'</li>').join("")+'</ul>':"")+(rx.review?'<h2>Review</h2><p style="margin:0"><b>'+dt(rx.review)+'</b>'+(rx.reviewNote?' · '+esc(rx.reviewNote):"")+'</p>':"");
+ printDoc(letterhead({title:"Prescription",patient:p,doctor:(v&&v.doctor&&v.doctor.name)?v.doctor:{name:ME.name,qual:ME.qual,reg:ME.reg},body,foot:"Take medicines only as written. Bring this prescription at your next visit."}))}
+const _paneMeds3=paneMeds;
+paneMeds=async function(){await _paneMeds3();const b=$("#pr");if(!b)return;b.onclick=()=>{const it=$$("#rb tr").map(tr=>{const o={};$$("[data-k]",tr).forEach(x=>o[x.dataset.k]=x.value.trim());return o}).filter(i=>i.generic);
+ const rx={items:it,dx:($("#dx")||{}).value||"",advice:(($("#adv")||{}).value||"").split("\\n").map(x=>x.trim()).filter(Boolean),review:($("#rvd")||{}).value||"",reviewNote:($("#rvn")||{}).value||""};printRx(rx,C.patient||C.visit.patient||{},C.visit)}};
+const _ipDischarge2=ipDischarge;
+ipDischarge=function(){_ipDischarge2();const b=$("#pd");if(!b)return;b.onclick=()=>{const f=readForm($("#ds")),a=IPD.admission,p=IPD.patient||a.patient||{};
+ const body='<p style="margin:0 0 6px"><b>'+esc(a.no)+'</b> · '+esc(a.ward||"")+' '+esc(a.bed||"")+' · admitted '+tm(a.admittedAt)+(a.dischargedAt?' · discharged '+tm(a.dischargedAt):"")+'</p>'+DIS.map(([k])=>f[k]?'<h2>'+esc(k)+'</h2><div style="white-space:pre-wrap">'+esc(f[k])+'</div>':"").join("")+'<p class="note">In an emergency (fever, bleeding, severe pain, breathlessness, wound discharge) come to the hospital at once.</p>';
+ printDoc(letterhead({title:"Discharge summary",patient:p,doctor:{name:a.doctor||ME.name},body:'<h2 style="font-size:18px;margin-top:4px">Discharge summary</h2>'+body}))}};
+function printResults(orders,p){const rows=orders.filter(o=>o.status==="reported");if(!rows.length)return toast("No reported results yet");
+ const body='<h2 style="font-size:18px;margin-top:4px">Investigation report</h2>'+rows.map(o=>'<h2>'+esc(o.test)+'</h2><div style="white-space:pre-wrap">'+esc(o.result||"")+'</div>'+(o.impression?'<p style="margin:4px 0 0"><b>Impression:</b> '+esc(o.impression)+'</p>':"")+'<p class="note">Reported '+(o.reportedAt?tm(o.reportedAt):esc(o.date||""))+(o.reportedBy?' by '+esc(o.reportedBy):"")+'</p>').join("");
+ printDoc(letterhead({title:"Report",patient:p,doctor:{name:ME.name,qual:ME.qual,reg:ME.reg},body,sign:true,foot:"Results must be interpreted by your doctor with your symptoms."}))}
+const _paneResultsPr=paneResults;
+paneResults=function(){_paneResultsPr();const bar=$("#wrs")&&$("#wrs").parentNode;const host=bar||(()=>{const d=document.createElement("div");d.className="acts";d.style.margin="0 0 10px";$("#pane").insertBefore(d,$("#pane").firstChild);return d})();if($("#prr"))return;const b=document.createElement("button");b.className="btn";b.id="prr";b.textContent="Print reports";host.appendChild(b);b.onclick=()=>printResults(C.orders||[],C.patient||C.visit.patient||{})};
+
+// ---------- light / dark / large text ----------
+(function(){const H=document.documentElement;let T={};try{T=JSON.parse(localStorage.getItem("rx_theme")||"{}")}catch{}
+ const apply=()=>{const dark=T.mode==="dark"||(T.mode!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches);H.dataset.theme=dark?"dark":"light";if(T.big)H.dataset.big="1";else delete H.dataset.big};
+ apply();try{matchMedia("(prefers-color-scheme: dark)").addEventListener("change",apply)}catch{}
+ const b=document.getElementById("thm");if(!b)return;
+ b.onclick=()=>{const m=document.createElement("div");m.className="modal";m.innerHTML='<div style="max-width:340px"><h3 style="margin-top:0">Display</h3>'+[["auto","Follow the phone"],["light","Light"],["dark","Dark"]].map(([k,l])=>'<label style="display:flex;gap:8px;padding:6px 0"><input type="radio" name="tm" value="'+k+'"'+((T.mode||"auto")===k?" checked":"")+'> '+l+'</label>').join("")+'<hr style="border:0;border-top:1px solid var(--line)"><label style="display:flex;gap:8px;padding:6px 0"><input type="checkbox" id="tbg"'+(T.big?" checked":"")+'> Large text</label><div class="acts"><button class="btn p" id="tok">Done</button></div></div>';document.body.appendChild(m);
+  m.querySelectorAll("input").forEach(i=>i.onchange=()=>{T.mode=(m.querySelector("input[name=tm]:checked")||{}).value||"auto";T.big=m.querySelector("#tbg").checked;try{localStorage.setItem("rx_theme",JSON.stringify(T))}catch{}apply()});
+  m.querySelector("#tok").onclick=()=>m.remove();m.onclick=e=>{if(e.target===m)m.remove()}}})();
+
+// ---------- the doctor's "Today" home screen ----------
+async function drawToday(box){let T;try{T=await api("/api/hmis/today")}catch(e){box.innerHTML="";return}
+ const h=new Date().getHours(),greet=h<12?"Good morning":h<17?"Good afternoon":"Good evening",pn=p=>esc((p&&p.name)||"")+'<small style="color:var(--muted)"> '+esc((p&&p.id)||"")+'</small>';
+ const card=(title,n,col,body,empty)=>'<div class="panel" style="border-top:3px solid '+col+'"><h3 style="display:flex;gap:8px;align-items:center">'+title+'<span class="pill" style="margin-left:auto;background:'+col+';color:#fff">'+n+'</span></h3><div class="pb" style="max-height:260px;overflow:auto;padding-top:6px">'+(n?body:'<div class="empty" style="padding:10px">'+empty+'</div>')+'</div></div>';
+ const li=(go,html)=>'<div class="tdr" data-go="'+esc(go)+'" style="padding:7px 4px;border-bottom:1px solid var(--line);cursor:pointer">'+html+'</div>';
+ box.innerHTML='<div style="display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;margin:2px 0 10px"><div><div style="font:700 22px Georgia,serif;color:var(--accent)">'+greet+', '+esc(T.me||"")+'</div><div style="color:var(--muted)">'+new Date().toLocaleDateString("en-IN",{weekday:"long",day:"numeric",month:"long"})+' · '+T.waiting.length+' waiting · '+T.seen+' seen'+(T.ot.length?' · '+T.ot.length+' in theatre':"")+'</div></div><div class="sp" style="flex:1"></div>'+(T.waiting.length?'<button class="btn p" id="tnext">Call next patient ›</button>':"")+'</div>'+
+ '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-bottom:14px">'+
+ card("Needs attention now",T.critical.length+T.ip.filter(x=>x.why.length).length,"var(--red)",T.critical.map(c=>li("v-"+c.visitId,'<b style="color:var(--red)">⚠ '+esc(c.test)+'</b> · '+pn(c.patient)+'<br><small>'+esc(c.items.join("; "))+'</small>')).join("")+T.ip.filter(x=>x.why.length).map(x=>li("ip-"+x.id,'<b style="color:var(--red)">⚠ '+esc(x.bed||x.no)+'</b> · '+pn(x.patient)+'<br><small>'+esc(x.why.join("; "))+'</small>')).join(""),"Nothing critical. 👍")+
+ card("Waiting",T.waiting.length,"var(--accent)",T.waiting.map(w=>li("v-"+w.visitId,(w.urgent?'<span class="pill red">Emergency</span> ':"")+'<b>#'+esc(w.token)+'</b> '+pn(w.patient)+'<br><small>'+esc(w.complaint||"")+' · '+tm(w.at)+'</small>')).join(""),"No one is waiting.")+
+ card("Theatre today",T.ot.length,"#7b5cd6",T.ot.map(o=>li("ot-"+o.id,'<b>'+esc(o.time||"--:--")+'</b> '+esc(o.procedure)+'<br><small>'+pn(o.patient)+' · '+esc(o.status)+'</small>')).join(""),"No operations today.")+
+ card("Reviews due today",T.reviews.length,"#c98a14",T.reviews.map(r=>li("v-"+r.visitId,(r.came?'<span class="pill grn">came</span> ':'<span class="pill amb">not yet</span> ')+pn(r.patient)+'<br><small>'+esc([r.dx,r.note].filter(Boolean).join(" · "))+'</small>')).join(""),"No reviews due.")+
+ card("Reports pending",T.pending.length,"var(--head)",T.pending.map(o=>li("v-"+o.visitId,'<b>'+esc(o.test)+'</b> · '+pn(o.patient)+'<br><small>ordered '+tm(o.at)+'</small>')).join(""),"All reports are in.")+
+ card("Inpatients",T.ip.length,"var(--green)",T.ip.map(x=>li("ip-"+x.id,'<b>'+esc(x.bed||x.no)+'</b> · '+pn(x.patient)+' <small>day '+x.day+'</small>'+(x.why.length?'<br><small style="color:var(--red)">'+esc(x.why.join("; "))+'</small>':""))).join(""),"No inpatients.")+'</div>';
+ $$(".tdr",box).forEach(r=>r.onclick=()=>{location.hash=r.dataset.go});
+ $("#tnext",box)&&($("#tnext",box).onclick=()=>{location.hash="v-"+T.waiting[0].visitId})}
+const _dashboard=dashboard;
+dashboard=async function(date){await _dashboard(date);if(date&&date!==today())return;const app=$("#app");if(!app||$("#today"))return;const box=document.createElement("div");box.id="today";app.insertBefore(box,app.firstChild);drawToday(box)};
+
+// ---------- patient timeline: every visit, test, scan, prescription, admission and operation on one line, with trends ----------
+async function paneTimeline(){const v=C.visit,p=C.patient||v.patient||{},pid=p.id||v.patient?.id;const pane=$("#pane");if(!pid){pane.innerHTML='<div class="empty">No Patient ID yet.</div>';return}
+ pane.innerHTML='<div class="empty">Loading the timeline…</div>';let T;try{T=await api("/api/hmis/timeline",{patientId:pid})}catch(e){pane.innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}
+ const K={visit:["OPD visit","var(--accent)","🩺"],ip:["Admission","var(--green)","🛏️"],ot:["Operation","#7b5cd6","🔪"],lab:["Lab","var(--head)","🧪"],img:["Imaging","#c98a14","🩻"],file:["Report file","#6d7f84","📄"],rx:["Prescription","#e35d4f","℞"]};
+ let F="all";const series=T.series||{};
+ const spark=(k,label,unit)=>{const s=series[k]||[];if(s.length<2)return "";const W=220,H=56,vals=s.map(x=>x.v),mn=Math.min(...vals),mx=Math.max(...vals),r=mx-mn||1,t0=s[0].t,t1=s[s.length-1].t||t0+1;
+  const pts=s.map(x=>[8+(W-16)*((x.t-t0)/((t1-t0)||1)),H-8-(H-16)*((x.v-mn)/r)]);const last=s[s.length-1];
+  return '<div style="border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:var(--card)"><div style="display:flex;gap:6px;align-items:baseline"><b style="font-size:13px">'+label+'</b><span style="margin-left:auto;font:700 16px system-ui;color:'+(last.f?"var(--red)":"var(--fg)")+'">'+last.v+'</span><small style="color:var(--muted)">'+unit+'</small></div><svg viewBox="0 0 '+W+' '+H+'" style="width:100%;height:56px"><polyline fill="none" stroke="var(--accent)" stroke-width="2" points="'+pts.map(q=>q.map(n=>n.toFixed(1)).join(",")).join(" ")+'"/>'+pts.map((q,i)=>'<circle cx="'+q[0].toFixed(1)+'" cy="'+q[1].toFixed(1)+'" r="3" fill="'+(s[i].f?"var(--red)":"var(--accent)")+'"><title>'+esc(new Date(s[i].t).toLocaleDateString("en-GB")+": "+s[i].v)+'</title></circle>').join("")+'</svg><small style="color:var(--muted)">'+s.length+' values · '+new Date(t0).toLocaleDateString("en-GB",{month:"short",year:"2-digit"})+' – '+new Date(t1).toLocaleDateString("en-GB",{month:"short",year:"2-digit"})+'</small></div>'};
+ const draw=()=>{const L=T.events.filter(e=>F==="all"||e.kind===F);let lastY="";
+  const sp=[["hb","Haemoglobin","g/dL"],["sugar","Blood sugar","mg/dL"],["hba1c","HbA1c","%"],["creat","Creatinine","mg/dL"],["weight","Weight","kg"],["sbp","Systolic BP","mmHg"],["tsh","TSH","mIU/L"],["platelet","Platelets","/cumm"]].map(([k,l,u])=>spark(k,l,u)).filter(Boolean);
+  pane.innerHTML=(sp.length?'<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;margin-bottom:12px">'+sp.join("")+'</div>':"")+
+  '<div class="sub" style="margin-bottom:8px">'+[["all","Everything"]].concat(Object.entries(K).map(([k,[l]])=>[k,l])).map(([k,l])=>'<button data-k="'+k+'" class="'+(F===k?"on":"")+'">'+l+' <small>'+(k==="all"?T.events.length:T.events.filter(e=>e.kind===k).length)+'</small></button>').join("")+'</div>'+
+  '<div style="position:relative;padding-left:26px">'+(L.length?'<div style="position:absolute;left:10px;top:4px;bottom:4px;width:2px;background:var(--line)"></div>':"")+L.map(e=>{const y=new Date(e.t).getFullYear();const yh=y!==lastY?(lastY=y,'<div style="margin:12px 0 6px -26px;font:700 13px system-ui;color:var(--muted)">'+y+'</div>'):"";const [l,c,i]=K[e.kind]||["",""];
+   return yh+'<div class="tle" data-go="'+esc(e.go||"")+'" style="position:relative;margin:0 0 8px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--card);'+(e.go?"cursor:pointer":"")+'"><span style="position:absolute;left:-23px;top:10px;width:16px;height:16px;border-radius:50%;background:'+c+';display:grid;place-items:center;font-size:9px;color:#fff">'+(e.kind==="rx"?"℞":"")+'</span><div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><b>'+esc(e.title)+'</b><small style="color:'+c+';font-weight:600">'+i+' '+l+'</small><small style="margin-left:auto;color:var(--muted)">'+new Date(e.t).toLocaleDateString("en-GB",{day:"2-digit",month:"short",year:"numeric"})+'</small></div>'+(e.text?'<div style="font-size:13px;margin-top:3px;white-space:pre-wrap;'+(e.flag?"color:var(--red)":"")+'">'+esc(e.text)+'</div>':"")+'</div>'}).join("")+(L.length?"":'<div class="empty">Nothing here yet.</div>')+'</div>';
+  $$(".sub button",pane).forEach(b=>b.onclick=()=>{F=b.dataset.k;draw()});$$(".tle[data-go]",pane).forEach(x=>x.dataset.go&&(x.onclick=()=>{location.hash=x.dataset.go}))};draw()}
 
 // ================= menu, notifications, modules =================
 let PLANF=null;
@@ -5507,7 +5868,7 @@ async function razorpayWebhook(request, env) {
 
 // ---------- patient web portal (/me): records, bills, reports and messages ----------
 function mePage() {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>My Patient ID · Rx Clinic</title>
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">${BRAND_HEAD}<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>My Patient ID · Rx Clinic</title>
 <style>${WEB_CSS}main{max-width:680px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-left)) 40px;display:flex;flex-direction:column;gap:14px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}.id{background:var(--teal);color:#fff;border-radius:14px;padding:16px}.id b{font:600 28px ui-monospace,monospace;display:block}
 input,textarea{width:100%;padding:12px;border:1px solid var(--line);border-radius:8px;font:inherit;background:var(--card);color:var(--fg)}button{background:var(--teal);color:#fff;border:0;border-radius:8px;padding:12px 16px;font-weight:600}
@@ -5518,17 +5879,41 @@ const $=(s)=>document.querySelector(s);const esc=(s)=>String(s??"").replace(/[&<
 let S=(()=>{try{return sessionStorage.getItem("rx_psession")||localStorage.getItem("rx_psession")}catch{return null}})();
 const tm=(ms)=>new Date(ms).toLocaleString("en-IN",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"});const inr=(x)=>"₹"+Math.round(x||0).toLocaleString("en-IN");
 async function api(p,b={}){const r=await fetch(p,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({session:S,...b})});const j=await r.json();if(r.status===401&&S){try{localStorage.removeItem("rx_psession");sessionStorage.removeItem("rx_psession")}catch{};S=null;login();throw new Error("Please sign in")}if(!r.ok)throw new Error(j.error||"Error");return j}
-function login(){$("#app").innerHTML='<div class="logo"><span class="rx">℞</span>Rx Clinic</div><div class="card"><h2 style="margin-top:0">My Patient ID</h2><p class="m">Sign in with your Patient ID, mobile or Aadhaar and your password.</p><input id="l" placeholder="Patient ID, mobile or Aadhaar"><br><br><input id="p" type="password" placeholder="Password"><p class="err" id="e"></p><button id="go">Sign in</button><p class="m">New here? Register in the Rx Clinic app, or ask the reception desk.</p></div>';
- $("#go").onclick=async()=>{try{const r=await fetch("/api/patient/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({login:$("#l").value,password:$("#p").value})});const j=await r.json();if(!r.ok)throw new Error(j.error);S=j.session;try{localStorage.setItem("rx_psession",S)}catch{};show("visits")}catch(err){$("#e").textContent=err.message}}}
+function login(mode){mode=mode||"otp";$("#app").innerHTML='<div class="logo"><span class="rx">℞</span>Rx Clinic</div><div class="card"><h2 style="margin-top:0">My reports and prescriptions</h2><div class="tabs" style="margin-bottom:10px"><button data-m="otp" class="'+(mode==="otp"?"on":"")+'">One-time code</button><button data-m="pw" class="'+(mode==="pw"?"on":"")+'">Password</button></div>'+
+ (mode==="otp"?'<p class="m">Enter your Health card ID (RXH-…), Patient ID or mobile number. We send a code to your registered mobile or email, so only you can see your reports.</p><input id="l" placeholder="Health card ID, Patient ID, mobile or email" autocomplete="username"><p class="m" style="margin:10px 0 6px">Send the code by</p><div class="tabs" id="ch"><button data-c="sms" class="on">SMS</button><button data-c="whatsapp">WhatsApp</button><button data-c="email">Email</button></div><div id="cbox" style="display:none;margin-top:12px"><p class="m" id="sentto"></p><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code" style="font:600 22px ui-monospace,monospace;letter-spacing:6px;text-align:center"></div><div id="pick"></div><p class="err" id="e"></p><button id="go">Send code</button>'
+ :'<p class="m">Sign in with your Health card ID, Patient ID, mobile or Aadhaar and your password.</p><input id="l" placeholder="Health card ID, Patient ID, mobile or Aadhaar"><br><br><input id="p" type="password" placeholder="Password"><p class="err" id="e"></p><button id="go">Sign in</button>')+'<p class="m">New here? Register in the Rx Clinic app, or ask the reception desk.</p></div>';
+ document.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>login(b.dataset.m));
+ const done=(j)=>{S=j.session;try{localStorage.setItem("rx_psession",S)}catch{};D=null;show("reports")};
+ const post=async(u,b)=>{const r=await fetch(u,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(b)});const j=await r.json();if(!r.ok)throw new Error(j.error);return j};
+ if(mode==="pw"){$("#go").onclick=async()=>{try{done(await post("/api/patient/login",{login:$("#l").value,password:$("#p").value}))}catch(err){$("#e").textContent=err.message}};return}
+ let ch="sms",sent=false;document.querySelectorAll("[data-c]").forEach(b=>b.onclick=()=>{ch=b.dataset.c;document.querySelectorAll("[data-c]").forEach(x=>x.classList.toggle("on",x===b));if(sent){sent=false;$("#cbox").style.display="none";$("#go").textContent="Send code"}});
+ $("#go").onclick=async()=>{$("#e").textContent="";const l=$("#l").value.trim();if(!l){$("#e").textContent="Enter your ID or mobile number";return}$("#go").disabled=true;
+  try{if(!sent){const j=await post("/api/patient/otp/send",{login:l,channel:ch});sent=true;$("#cbox").style.display="block";$("#sentto").textContent="Code sent to "+j.to+". It is valid for 10 minutes.";$("#go").textContent="Verify and open";$("#code").focus()}
+   else{const j=await post("/api/patient/otp/verify",{login:l,code:$("#code").value,pick:window.__pick||""});
+    if(j.choose){$("#pick").innerHTML='<p class="m">This mobile is used by more than one patient. Choose who:</p>'+j.choose.map(c=>'<button class="pk" data-id="'+esc(c.id)+'" style="display:block;width:100%;margin:6px 0;background:var(--soft);color:var(--fg);text-align:left">'+esc(c.name)+' · '+esc([c.age?c.age+" y":"",c.sex].filter(Boolean).join(" "))+'</button>').join("");document.querySelectorAll(".pk").forEach(b=>b.onclick=()=>{window.__pick=b.dataset.id;$("#go").click()})}
+    else done(j)}}catch(err){$("#e").textContent=err.message}$("#go").disabled=false}}
 let D=null;
 async function show(tab){try{D=D||await api("/api/patient/me")}catch(e){return}const p=D.patient;
- $("#app").innerHTML='<div class="id"><small>PATIENT ID</small><b>'+esc(p.id)+'</b>'+esc(p.name)+' · '+esc([p.age?p.age+" y":"",p.sex].filter(Boolean).join(" · "))+'</div><div class="tabs">'+[["visits","Visits & prescriptions"],["bills","Bills"],["chat","Messages"]].map(([k,l])=>'<button data-t="'+k+'" class="'+(tab===k?"on":"")+'">'+l+'</button>').join("")+'<button id="so" style="background:none;color:var(--muted)">Sign out</button></div><div id="pane"></div>';
+ $("#app").innerHTML='<div class="id"><small>HEALTH CARD ID</small><b>'+esc(p.card||p.id)+'</b>'+esc(p.name)+' · '+esc([p.age?p.age+" y":"",p.sex].filter(Boolean).join(" · "))+'<div style="opacity:.8;font-size:12px;margin-top:4px">Patient ID '+esc(p.id)+'</div></div><div class="tabs">'+[["reports","Reports"],["visits","Visits & prescriptions"],["bills","Bills"],["chat","Messages"],["me","My details"]].map(([k,l])=>'<button data-t="'+k+'" class="'+(tab===k?"on":"")+'">'+l+'</button>').join("")+'<button id="so" style="background:none;color:var(--muted)">Sign out</button></div><div id="pane"></div>';
  document.querySelectorAll("[data-t]").forEach(b=>b.onclick=()=>show(b.dataset.t));$("#so").onclick=()=>{try{localStorage.removeItem("rx_psession");sessionStorage.removeItem("rx_psession")}catch{};S=null;D=null;login()};
  const pane=$("#pane");
- if(tab==="visits")pane.innerHTML=(D.visits.map(v=>'<div class="card"><b>'+esc(v.date)+'</b> · '+esc(v.doctor||"")+'<div>'+esc(v.diagnosis||v.complaint||"")+'</div>'+((v.rx&&v.rx.items)||[]).map(i=>'<div class="m">• '+esc([i.form,i.generic,i.strength,i.dose,i.frequency,i.timing,i.duration].filter(Boolean).join(" "))+'</div>').join("")+(v.reports||[]).filter(r=>r.status==="reported").map(r=>'<div class="m"><b>'+esc(r.test)+':</b> '+esc(r.impression||r.result)+'</div>').join("")+'</div>').join("")||'<div class="card m">No visits yet.</div>');
+ if(tab==="reports"){pane.innerHTML='<div class="card m">Loading your reports…</div>';let R;try{R=await api("/api/patient/reports")}catch(e){pane.innerHTML='<div class="card err">'+esc(e.message)+'</div>';return}
+  const fl=(x)=>/critical|high|low|positive|abnormal/i.test(x||"");
+  pane.innerHTML=(R.discharges.length?'<h3 style="margin:4px 0">Discharge summaries</h3>'+R.discharges.map((d,i)=>'<div class="card"><b>'+esc(d.no)+'</b> · '+(d.discharged?tm(d.discharged):"")+'<div>'+esc(d.fields["Final diagnosis"]||"")+'</div><button class="ds" data-i="'+i+'" style="margin-top:8px;padding:8px 12px">View</button></div>').join(""):"")+
+  '<h3 style="margin:4px 0">Test results</h3>'+(R.orders.map(o=>'<div class="card"><b>'+esc(o.test)+'</b> <span class="m">· '+esc(o.modality)+' · '+esc(o.date||"")+'</span><div style="white-space:pre-wrap;margin-top:6px">'+esc(o.result)+'</div>'+(o.impression?'<div style="margin-top:6px"><b>Impression:</b> '+esc(o.impression)+'</div>':"")+'</div>').join("")||'<div class="card m">No test results yet.</div>')+
+  '<h3 style="margin:4px 0">Report files</h3>'+(R.files.map(f=>'<div class="card" style="display:flex;gap:10px;align-items:center"><span style="font-size:22px">'+(/pdf/.test(f.type||"")?"📄":/dicom/.test(f.type||"")?"🩻":"🖼️")+'</span><div style="flex:1"><b>'+esc(f.name||"Report")+'</b><div class="m">'+(f.at?tm(f.at):"")+'</div></div><button class="of" data-id="'+esc(f.id)+'" style="padding:8px 12px">Open</button></div>').join("")||'<div class="card m">No report files yet.</div>')+
+  '<p class="m">Please discuss your results with your doctor. Do not change medicines on your own.</p>';
+  document.querySelectorAll(".of").forEach(b=>b.onclick=async()=>{b.disabled=true;b.textContent="Opening…";try{const f=await api("/api/files/get",{id:b.dataset.id});const bin=atob(String(f.data).replace(/^data:[^,]*,/,""));const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);const url=URL.createObjectURL(new Blob([u],{type:f.type||"application/octet-stream"}));const a=document.createElement("a");a.href=url;a.target="_blank";a.download=f.name||"report";document.body.appendChild(a);a.click();a.remove()}catch(e){alert(e.message)}b.disabled=false;b.textContent="Open"});
+  document.querySelectorAll(".ds").forEach(b=>b.onclick=()=>{const d=R.discharges[+b.dataset.i];const w=window.open("","_blank");if(!w)return alert("Allow pop-ups to view");w.document.write('<html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Discharge summary</title><style>body{font:15px system-ui;padding:16px;max-width:760px;margin:auto}h4{margin:14px 0 4px;color:#0f5f6b}p{white-space:pre-wrap;margin:0}</style></head><body><h2>Discharge summary · '+esc(d.no)+'</h2>'+Object.entries(d.fields).filter(([,x])=>x).map(([k,x])=>'<h4>'+esc(k)+'</h4><p>'+esc(x)+'</p>').join("")+'</body></html>');w.document.close()})}
+ else if(tab==="me"){pane.innerHTML='<div class="card"><h3 style="margin-top:0">My details</h3><p class="m">Health card ID <b>'+esc(p.card||"")+'</b> · Patient ID <b>'+esc(p.id)+'</b></p><p>Mobile: '+esc(p.phone?"XXXXXX"+p.phone.slice(-4):"–")+'<br>Aadhaar: '+esc(p.aadhaar||"–")+'</p><label class="m">Email for one-time codes</label><input id="em" type="email" value="'+esc(p.email||"")+'" placeholder="you@example.com"><p class="err" id="ee"></p><button id="es">Save email</button></div>';
+  $("#es").onclick=async()=>{try{await api("/api/patient/update",{email:$("#em").value});D=null;$("#ee").style.color="var(--teal)";$("#ee").textContent="Saved"}catch(e){$("#ee").style.color="";$("#ee").textContent=e.message}}}
+ else if(tab==="visits")pane.innerHTML=(D.visits.map(v=>'<div class="card"><b>'+esc(v.date)+'</b> · '+esc(v.doctor||"")+'<div>'+esc(v.diagnosis||v.complaint||"")+'</div>'+((v.rx&&v.rx.items)||[]).map(i=>'<div class="m">• '+esc([i.form,i.generic,i.strength,i.dose,i.frequency,i.timing,i.duration].filter(Boolean).join(" "))+'</div>').join("")+(v.reports||[]).filter(r=>r.status==="reported").map(r=>'<div class="m"><b>'+esc(r.test)+':</b> '+esc(r.impression||r.result)+'</div>').join("")+'</div>').join("")||'<div class="card m">No visits yet.</div>');
  else if(tab==="bills")pane.innerHTML=(D.bills.map(b=>'<div class="card"><b>'+esc(b.deptName)+' · '+esc(b.no)+'</b> · '+esc(b.date)+'<div>'+inr(b.total)+(b.balance>0?' · <span class="err">due '+inr(b.balance)+'</span>':' · paid')+'</div></div>').join("")||'<div class="card m">No bills.</div>');
  else{const r=await api("/api/chat/get");pane.innerHTML='<div class="card"><div id="ml" style="max-height:55vh;overflow:auto;display:flex;flex-direction:column">'+(r.messages.map(m=>'<div class="msg" style="align-self:'+(m.from==="patient"?"flex-end":"flex-start")+';background:'+(m.from==="patient"?"var(--soft)":"var(--band)")+'">'+esc(m.text)+'<div class="m">'+(m.from==="patient"?"You":esc(m.by))+' · '+tm(m.at)+'</div></div>').join("")||'<p class="m">Send a message to the clinic. The staff will reply here.</p>')+'</div><br><textarea id="t" rows="2" placeholder="Write a message"></textarea><br><br><button id="s">Send</button></div>';
   const ml=$("#ml");ml.scrollTop=ml.scrollHeight;$("#s").onclick=async()=>{const t=$("#t").value.trim();if(!t)return;try{await api("/api/chat/send",{text:t});show("chat")}catch(e){alert(e.message)}}}}
-if(S)show(location.hash==="#chat"?"chat":"visits");else login();
+if(S)show(location.hash==="#chat"?"chat":"reports");else login();
 </script>${publicBot({ mode: "patient", title: "SRK Bot · your clinic helper", button: "Ask", hello: "Hello! Ask me about your medicines, reports, review date, clinic timings or booking. You can write in English, தமிழ், हिन्दी, తెలుగు, ಕನ್ನಡ or മലയാളം.", chips: ["How do I take my medicines?", "What do my reports mean?", "When is my review?", "Clinic timings"], placeholder: "Type your question", note: "SRK Bot helps explain; it does not replace your doctor. Emergency? Call 108." })}</body></html>`;
 }
+
+// QR Code Generator for JavaScript, Copyright (c) 2009 Kazuhiko Arase, MIT license (qrcode-generator 1.4.4)
+const QR_JS = "// QR Code Generator for JavaScript, Copyright (c) 2009 Kazuhiko Arase, MIT license (qrcode-generator 1.4.4)\nvar qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],f={},c=function(t,r){o=function(t){for(var r=new Array(t),e=0;e<t;e+=1){r[e]=new Array(t);for(var n=0;n<t;n+=1)r[e][n]=null}return r}(i=4*e+17),l(0,0),l(i-7,0),l(0,i-7),s(),h(),d(t,r),e>=7&&v(t),null==a&&(a=p(e,n,u)),w(a,r)},l=function(t,r){for(var e=-1;e<=7;e+=1)if(!(t+e<=-1||i<=t+e))for(var n=-1;n<=7;n+=1)r+n<=-1||i<=r+n||(o[t+e][r+n]=0<=e&&e<=6&&(0==n||6==n)||0<=n&&n<=6&&(0==e||6==e)||2<=e&&e<=4&&2<=n&&n<=4)},h=function(){for(var t=8;t<i-8;t+=1)null==o[t][6]&&(o[t][6]=t%2==0);for(var r=8;r<i-8;r+=1)null==o[6][r]&&(o[6][r]=r%2==0)},s=function(){for(var t=B.getPatternPosition(e),r=0;r<t.length;r+=1)for(var n=0;n<t.length;n+=1){var i=t[r],a=t[n];if(null==o[i][a])for(var u=-2;u<=2;u+=1)for(var f=-2;f<=2;f+=1)o[i+u][a+f]=-2==u||2==u||-2==f||2==f||0==u&&0==f}},v=function(t){for(var r=B.getBCHTypeNumber(e),n=0;n<18;n+=1){var a=!t&&1==(r>>n&1);o[Math.floor(n/3)][n%3+i-8-3]=a}for(n=0;n<18;n+=1){a=!t&&1==(r>>n&1);o[n%3+i-8-3][Math.floor(n/3)]=a}},d=function(t,r){for(var e=n<<3|r,a=B.getBCHTypeInfo(e),u=0;u<15;u+=1){var f=!t&&1==(a>>u&1);u<6?o[u][8]=f:u<8?o[u+1][8]=f:o[i-15+u][8]=f}for(u=0;u<15;u+=1){f=!t&&1==(a>>u&1);u<8?o[8][i-u-1]=f:u<9?o[8][15-u-1+1]=f:o[8][15-u-1]=f}o[i-8][8]=!t},w=function(t,r){for(var e=-1,n=i-1,a=7,u=0,f=B.getMaskFunction(r),c=i-1;c>0;c-=2)for(6==c&&(c-=1);;){for(var g=0;g<2;g+=1)if(null==o[n][c-g]){var l=!1;u<t.length&&(l=1==(t[u]>>>a&1)),f(n,c-g)&&(l=!l),o[n][c-g]=l,-1==(a-=1)&&(u+=1,a=7)}if((n+=e)<0||i<=n){n-=e,e=-e;break}}},p=function(t,r,e){for(var n=A.getRSBlocks(t,r),o=b(),i=0;i<e.length;i+=1){var a=e[i];o.put(a.getMode(),4),o.put(a.getLength(),B.getLengthInBits(a.getMode(),t)),a.write(o)}var u=0;for(i=0;i<n.length;i+=1)u+=n[i].dataCount;if(o.getLengthInBits()>8*u)throw\"code length overflow. (\"+o.getLengthInBits()+\">\"+8*u+\")\";for(o.getLengthInBits()+4<=8*u&&o.put(0,4);o.getLengthInBits()%8!=0;)o.putBit(!1);for(;!(o.getLengthInBits()>=8*u||(o.put(236,8),o.getLengthInBits()>=8*u));)o.put(17,8);return function(t,r){for(var e=0,n=0,o=0,i=new Array(r.length),a=new Array(r.length),u=0;u<r.length;u+=1){var f=r[u].dataCount,c=r[u].totalCount-f;n=Math.max(n,f),o=Math.max(o,c),i[u]=new Array(f);for(var g=0;g<i[u].length;g+=1)i[u][g]=255&t.getBuffer()[g+e];e+=f;var l=B.getErrorCorrectPolynomial(c),h=k(i[u],l.getLength()-1).mod(l);for(a[u]=new Array(l.getLength()-1),g=0;g<a[u].length;g+=1){var s=g+h.getLength()-a[u].length;a[u][g]=s>=0?h.getAt(s):0}}var v=0;for(g=0;g<r.length;g+=1)v+=r[g].totalCount;var d=new Array(v),w=0;for(g=0;g<n;g+=1)for(u=0;u<r.length;u+=1)g<i[u].length&&(d[w]=i[u][g],w+=1);for(g=0;g<o;g+=1)for(u=0;u<r.length;u+=1)g<a[u].length&&(d[w]=a[u][g],w+=1);return d}(o,n)};f.addData=function(t,r){var e=null;switch(r=r||\"Byte\"){case\"Numeric\":e=M(t);break;case\"Alphanumeric\":e=x(t);break;case\"Byte\":e=m(t);break;case\"Kanji\":e=L(t);break;default:throw\"mode:\"+r}u.push(e),a=null},f.isDark=function(t,r){if(t<0||i<=t||r<0||i<=r)throw t+\",\"+r;return o[t][r]},f.getModuleCount=function(){return i},f.make=function(){if(e<1){for(var t=1;t<40;t++){for(var r=A.getRSBlocks(t,n),o=b(),i=0;i<u.length;i++){var a=u[i];o.put(a.getMode(),4),o.put(a.getLength(),B.getLengthInBits(a.getMode(),t)),a.write(o)}var g=0;for(i=0;i<r.length;i++)g+=r[i].dataCount;if(o.getLengthInBits()<=8*g)break}e=t}c(!1,function(){for(var t=0,r=0,e=0;e<8;e+=1){c(!0,e);var n=B.getLostPoint(f);(0==e||t>n)&&(t=n,r=e)}return r}())},f.createTableTag=function(t,r){t=t||2;var e=\"\";e+='<table style=\"',e+=\" border-width: 0px; border-style: none;\",e+=\" border-collapse: collapse;\",e+=\" padding: 0px; margin: \"+(r=void 0===r?4*t:r)+\"px;\",e+='\">',e+=\"<tbody>\";for(var n=0;n<f.getModuleCount();n+=1){e+=\"<tr>\";for(var o=0;o<f.getModuleCount();o+=1)e+='<td style=\"',e+=\" border-width: 0px; border-style: none;\",e+=\" border-collapse: collapse;\",e+=\" padding: 0px; margin: 0px;\",e+=\" width: \"+t+\"px;\",e+=\" height: \"+t+\"px;\",e+=\" background-color: \",e+=f.isDark(n,o)?\"#000000\":\"#ffffff\",e+=\";\",e+='\"/>';e+=\"</tr>\"}return e+=\"</tbody>\",e+=\"</table>\"},f.createSvgTag=function(t,r,e,n){var o={};\"object\"==typeof arguments[0]&&(t=(o=arguments[0]).cellSize,r=o.margin,e=o.alt,n=o.title),t=t||2,r=void 0===r?4*t:r,(e=\"string\"==typeof e?{text:e}:e||{}).text=e.text||null,e.id=e.text?e.id||\"qrcode-description\":null,(n=\"string\"==typeof n?{text:n}:n||{}).text=n.text||null,n.id=n.text?n.id||\"qrcode-title\":null;var i,a,u,c,g=f.getModuleCount()*t+2*r,l=\"\";for(c=\"l\"+t+\",0 0,\"+t+\" -\"+t+\",0 0,-\"+t+\"z \",l+='<svg version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\"',l+=o.scalable?\"\":' width=\"'+g+'px\" height=\"'+g+'px\"',l+=' viewBox=\"0 0 '+g+\" \"+g+'\" ',l+=' preserveAspectRatio=\"xMinYMin meet\"',l+=n.text||e.text?' role=\"img\" aria-labelledby=\"'+y([n.id,e.id].join(\" \").trim())+'\"':\"\",l+=\">\",l+=n.text?'<title id=\"'+y(n.id)+'\">'+y(n.text)+\"</title>\":\"\",l+=e.text?'<description id=\"'+y(e.id)+'\">'+y(e.text)+\"</description>\":\"\",l+='<rect width=\"100%\" height=\"100%\" fill=\"white\" cx=\"0\" cy=\"0\"/>',l+='<path d=\"',a=0;a<f.getModuleCount();a+=1)for(u=a*t+r,i=0;i<f.getModuleCount();i+=1)f.isDark(a,i)&&(l+=\"M\"+(i*t+r)+\",\"+u+c);return l+='\" stroke=\"transparent\" fill=\"black\"/>',l+=\"</svg>\"},f.createDataURL=function(t,r){t=t||2,r=void 0===r?4*t:r;var e=f.getModuleCount()*t+2*r,n=r,o=e-r;return I(e,e,function(r,e){if(n<=r&&r<o&&n<=e&&e<o){var i=Math.floor((r-n)/t),a=Math.floor((e-n)/t);return f.isDark(a,i)?0:1}return 1})},f.createImgTag=function(t,r,e){t=t||2,r=void 0===r?4*t:r;var n=f.getModuleCount()*t+2*r,o=\"\";return o+=\"<img\",o+=' src=\"',o+=f.createDataURL(t,r),o+='\"',o+=' width=\"',o+=n,o+='\"',o+=' height=\"',o+=n,o+='\"',e&&(o+=' alt=\"',o+=y(e),o+='\"'),o+=\"/>\"};var y=function(t){for(var r=\"\",e=0;e<t.length;e+=1){var n=t.charAt(e);switch(n){case\"<\":r+=\"&lt;\";break;case\">\":r+=\"&gt;\";break;case\"&\":r+=\"&amp;\";break;case'\"':r+=\"&quot;\";break;default:r+=n}}return r};return f.createASCII=function(t,r){if((t=t||1)<2)return function(t){t=void 0===t?2:t;var r,e,n,o,i,a=1*f.getModuleCount()+2*t,u=t,c=a-t,g={\"\u2588\u2588\":\"\u2588\",\"\u2588 \":\"\u2580\",\" \u2588\":\"\u2584\",\"  \":\" \"},l={\"\u2588\u2588\":\"\u2580\",\"\u2588 \":\"\u2580\",\" \u2588\":\" \",\"  \":\" \"},h=\"\";for(r=0;r<a;r+=2){for(n=Math.floor((r-u)/1),o=Math.floor((r+1-u)/1),e=0;e<a;e+=1)i=\"\u2588\",u<=e&&e<c&&u<=r&&r<c&&f.isDark(n,Math.floor((e-u)/1))&&(i=\" \"),u<=e&&e<c&&u<=r+1&&r+1<c&&f.isDark(o,Math.floor((e-u)/1))?i+=\" \":i+=\"\u2588\",h+=t<1&&r+1>=c?l[i]:g[i];h+=\"\\n\"}return a%2&&t>0?h.substring(0,h.length-a-1)+Array(a+1).join(\"\u2580\"):h.substring(0,h.length-1)}(r);t-=1,r=void 0===r?2*t:r;var e,n,o,i,a=f.getModuleCount()*t+2*r,u=r,c=a-r,g=Array(t+1).join(\"\u2588\u2588\"),l=Array(t+1).join(\"  \"),h=\"\",s=\"\";for(e=0;e<a;e+=1){for(o=Math.floor((e-u)/t),s=\"\",n=0;n<a;n+=1)i=1,u<=n&&n<c&&u<=e&&e<c&&f.isDark(o,Math.floor((n-u)/t))&&(i=0),s+=i?g:l;for(o=0;o<t;o+=1)h+=s+\"\\n\"}return h.substring(0,h.length-1)},f.renderTo2dContext=function(t,r){r=r||2;for(var e=f.getModuleCount(),n=0;n<e;n++)for(var o=0;o<e;o++)t.fillStyle=f.isDark(n,o)?\"black\":\"white\",t.fillRect(n*r,o*r,r,r)},f};t.stringToBytes=(t.stringToBytesFuncs={default:function(t){for(var r=[],e=0;e<t.length;e+=1){var n=t.charCodeAt(e);r.push(255&n)}return r}}).default,t.createStringToBytes=function(t,r){var e=function(){for(var e=S(t),n=function(){var t=e.read();if(-1==t)throw\"eof\";return t},o=0,i={};;){var a=e.read();if(-1==a)break;var u=n(),f=n()<<8|n();i[String.fromCharCode(a<<8|u)]=f,o+=1}if(o!=r)throw o+\" != \"+r;return i}(),n=\"?\".charCodeAt(0);return function(t){for(var r=[],o=0;o<t.length;o+=1){var i=t.charCodeAt(o);if(i<128)r.push(i);else{var a=e[t.charAt(o)];\"number\"==typeof a?(255&a)==a?r.push(a):(r.push(a>>>8),r.push(255&a)):r.push(n)}}return r}};var r,e,n,o,i,a=1,u=2,f=4,c=8,g={L:1,M:0,Q:3,H:2},l=0,h=1,s=2,v=3,d=4,w=5,p=6,y=7,B=(r=[[],[6,18],[6,22],[6,26],[6,30],[6,34],[6,22,38],[6,24,42],[6,26,46],[6,28,50],[6,30,54],[6,32,58],[6,34,62],[6,26,46,66],[6,26,48,70],[6,26,50,74],[6,30,54,78],[6,30,56,82],[6,30,58,86],[6,34,62,90],[6,28,50,72,94],[6,26,50,74,98],[6,30,54,78,102],[6,28,54,80,106],[6,32,58,84,110],[6,30,58,86,114],[6,34,62,90,118],[6,26,50,74,98,122],[6,30,54,78,102,126],[6,26,52,78,104,130],[6,30,56,82,108,134],[6,34,60,86,112,138],[6,30,58,86,114,142],[6,34,62,90,118,146],[6,30,54,78,102,126,150],[6,24,50,76,102,128,154],[6,28,54,80,106,132,158],[6,32,58,84,110,136,162],[6,26,54,82,110,138,166],[6,30,58,86,114,142,170]],e=1335,n=7973,i=function(t){for(var r=0;0!=t;)r+=1,t>>>=1;return r},(o={}).getBCHTypeInfo=function(t){for(var r=t<<10;i(r)-i(e)>=0;)r^=e<<i(r)-i(e);return 21522^(t<<10|r)},o.getBCHTypeNumber=function(t){for(var r=t<<12;i(r)-i(n)>=0;)r^=n<<i(r)-i(n);return t<<12|r},o.getPatternPosition=function(t){return r[t-1]},o.getMaskFunction=function(t){switch(t){case l:return function(t,r){return(t+r)%2==0};case h:return function(t,r){return t%2==0};case s:return function(t,r){return r%3==0};case v:return function(t,r){return(t+r)%3==0};case d:return function(t,r){return(Math.floor(t/2)+Math.floor(r/3))%2==0};case w:return function(t,r){return t*r%2+t*r%3==0};case p:return function(t,r){return(t*r%2+t*r%3)%2==0};case y:return function(t,r){return(t*r%3+(t+r)%2)%2==0};default:throw\"bad maskPattern:\"+t}},o.getErrorCorrectPolynomial=function(t){for(var r=k([1],0),e=0;e<t;e+=1)r=r.multiply(k([1,C.gexp(e)],0));return r},o.getLengthInBits=function(t,r){if(1<=r&&r<10)switch(t){case a:return 10;case u:return 9;case f:case c:return 8;default:throw\"mode:\"+t}else if(r<27)switch(t){case a:return 12;case u:return 11;case f:return 16;case c:return 10;default:throw\"mode:\"+t}else{if(!(r<41))throw\"type:\"+r;switch(t){case a:return 14;case u:return 13;case f:return 16;case c:return 12;default:throw\"mode:\"+t}}},o.getLostPoint=function(t){for(var r=t.getModuleCount(),e=0,n=0;n<r;n+=1)for(var o=0;o<r;o+=1){for(var i=0,a=t.isDark(n,o),u=-1;u<=1;u+=1)if(!(n+u<0||r<=n+u))for(var f=-1;f<=1;f+=1)o+f<0||r<=o+f||0==u&&0==f||a==t.isDark(n+u,o+f)&&(i+=1);i>5&&(e+=3+i-5)}for(n=0;n<r-1;n+=1)for(o=0;o<r-1;o+=1){var c=0;t.isDark(n,o)&&(c+=1),t.isDark(n+1,o)&&(c+=1),t.isDark(n,o+1)&&(c+=1),t.isDark(n+1,o+1)&&(c+=1),0!=c&&4!=c||(e+=3)}for(n=0;n<r;n+=1)for(o=0;o<r-6;o+=1)t.isDark(n,o)&&!t.isDark(n,o+1)&&t.isDark(n,o+2)&&t.isDark(n,o+3)&&t.isDark(n,o+4)&&!t.isDark(n,o+5)&&t.isDark(n,o+6)&&(e+=40);for(o=0;o<r;o+=1)for(n=0;n<r-6;n+=1)t.isDark(n,o)&&!t.isDark(n+1,o)&&t.isDark(n+2,o)&&t.isDark(n+3,o)&&t.isDark(n+4,o)&&!t.isDark(n+5,o)&&t.isDark(n+6,o)&&(e+=40);var g=0;for(o=0;o<r;o+=1)for(n=0;n<r;n+=1)t.isDark(n,o)&&(g+=1);return e+=Math.abs(100*g/r/r-50)/5*10},o),C=function(){for(var t=new Array(256),r=new Array(256),e=0;e<8;e+=1)t[e]=1<<e;for(e=8;e<256;e+=1)t[e]=t[e-4]^t[e-5]^t[e-6]^t[e-8];for(e=0;e<255;e+=1)r[t[e]]=e;var n={glog:function(t){if(t<1)throw\"glog(\"+t+\")\";return r[t]},gexp:function(r){for(;r<0;)r+=255;for(;r>=256;)r-=255;return t[r]}};return n}();function k(t,r){if(void 0===t.length)throw t.length+\"/\"+r;var e=function(){for(var e=0;e<t.length&&0==t[e];)e+=1;for(var n=new Array(t.length-e+r),o=0;o<t.length-e;o+=1)n[o]=t[o+e];return n}(),n={getAt:function(t){return e[t]},getLength:function(){return e.length},multiply:function(t){for(var r=new Array(n.getLength()+t.getLength()-1),e=0;e<n.getLength();e+=1)for(var o=0;o<t.getLength();o+=1)r[e+o]^=C.gexp(C.glog(n.getAt(e))+C.glog(t.getAt(o)));return k(r,0)},mod:function(t){if(n.getLength()-t.getLength()<0)return n;for(var r=C.glog(n.getAt(0))-C.glog(t.getAt(0)),e=new Array(n.getLength()),o=0;o<n.getLength();o+=1)e[o]=n.getAt(o);for(o=0;o<t.getLength();o+=1)e[o]^=C.gexp(C.glog(t.getAt(o))+r);return k(e,0).mod(t)}};return n}var A=function(){var t=[[1,26,19],[1,26,16],[1,26,13],[1,26,9],[1,44,34],[1,44,28],[1,44,22],[1,44,16],[1,70,55],[1,70,44],[2,35,17],[2,35,13],[1,100,80],[2,50,32],[2,50,24],[4,25,9],[1,134,108],[2,67,43],[2,33,15,2,34,16],[2,33,11,2,34,12],[2,86,68],[4,43,27],[4,43,19],[4,43,15],[2,98,78],[4,49,31],[2,32,14,4,33,15],[4,39,13,1,40,14],[2,121,97],[2,60,38,2,61,39],[4,40,18,2,41,19],[4,40,14,2,41,15],[2,146,116],[3,58,36,2,59,37],[4,36,16,4,37,17],[4,36,12,4,37,13],[2,86,68,2,87,69],[4,69,43,1,70,44],[6,43,19,2,44,20],[6,43,15,2,44,16],[4,101,81],[1,80,50,4,81,51],[4,50,22,4,51,23],[3,36,12,8,37,13],[2,116,92,2,117,93],[6,58,36,2,59,37],[4,46,20,6,47,21],[7,42,14,4,43,15],[4,133,107],[8,59,37,1,60,38],[8,44,20,4,45,21],[12,33,11,4,34,12],[3,145,115,1,146,116],[4,64,40,5,65,41],[11,36,16,5,37,17],[11,36,12,5,37,13],[5,109,87,1,110,88],[5,65,41,5,66,42],[5,54,24,7,55,25],[11,36,12,7,37,13],[5,122,98,1,123,99],[7,73,45,3,74,46],[15,43,19,2,44,20],[3,45,15,13,46,16],[1,135,107,5,136,108],[10,74,46,1,75,47],[1,50,22,15,51,23],[2,42,14,17,43,15],[5,150,120,1,151,121],[9,69,43,4,70,44],[17,50,22,1,51,23],[2,42,14,19,43,15],[3,141,113,4,142,114],[3,70,44,11,71,45],[17,47,21,4,48,22],[9,39,13,16,40,14],[3,135,107,5,136,108],[3,67,41,13,68,42],[15,54,24,5,55,25],[15,43,15,10,44,16],[4,144,116,4,145,117],[17,68,42],[17,50,22,6,51,23],[19,46,16,6,47,17],[2,139,111,7,140,112],[17,74,46],[7,54,24,16,55,25],[34,37,13],[4,151,121,5,152,122],[4,75,47,14,76,48],[11,54,24,14,55,25],[16,45,15,14,46,16],[6,147,117,4,148,118],[6,73,45,14,74,46],[11,54,24,16,55,25],[30,46,16,2,47,17],[8,132,106,4,133,107],[8,75,47,13,76,48],[7,54,24,22,55,25],[22,45,15,13,46,16],[10,142,114,2,143,115],[19,74,46,4,75,47],[28,50,22,6,51,23],[33,46,16,4,47,17],[8,152,122,4,153,123],[22,73,45,3,74,46],[8,53,23,26,54,24],[12,45,15,28,46,16],[3,147,117,10,148,118],[3,73,45,23,74,46],[4,54,24,31,55,25],[11,45,15,31,46,16],[7,146,116,7,147,117],[21,73,45,7,74,46],[1,53,23,37,54,24],[19,45,15,26,46,16],[5,145,115,10,146,116],[19,75,47,10,76,48],[15,54,24,25,55,25],[23,45,15,25,46,16],[13,145,115,3,146,116],[2,74,46,29,75,47],[42,54,24,1,55,25],[23,45,15,28,46,16],[17,145,115],[10,74,46,23,75,47],[10,54,24,35,55,25],[19,45,15,35,46,16],[17,145,115,1,146,116],[14,74,46,21,75,47],[29,54,24,19,55,25],[11,45,15,46,46,16],[13,145,115,6,146,116],[14,74,46,23,75,47],[44,54,24,7,55,25],[59,46,16,1,47,17],[12,151,121,7,152,122],[12,75,47,26,76,48],[39,54,24,14,55,25],[22,45,15,41,46,16],[6,151,121,14,152,122],[6,75,47,34,76,48],[46,54,24,10,55,25],[2,45,15,64,46,16],[17,152,122,4,153,123],[29,74,46,14,75,47],[49,54,24,10,55,25],[24,45,15,46,46,16],[4,152,122,18,153,123],[13,74,46,32,75,47],[48,54,24,14,55,25],[42,45,15,32,46,16],[20,147,117,4,148,118],[40,75,47,7,76,48],[43,54,24,22,55,25],[10,45,15,67,46,16],[19,148,118,6,149,119],[18,75,47,31,76,48],[34,54,24,34,55,25],[20,45,15,61,46,16]],r=function(t,r){var e={};return e.totalCount=t,e.dataCount=r,e},e={};return e.getRSBlocks=function(e,n){var o=function(r,e){switch(e){case g.L:return t[4*(r-1)+0];case g.M:return t[4*(r-1)+1];case g.Q:return t[4*(r-1)+2];case g.H:return t[4*(r-1)+3];default:return}}(e,n);if(void 0===o)throw\"bad rs block @ typeNumber:\"+e+\"/errorCorrectionLevel:\"+n;for(var i=o.length/3,a=[],u=0;u<i;u+=1)for(var f=o[3*u+0],c=o[3*u+1],l=o[3*u+2],h=0;h<f;h+=1)a.push(r(c,l));return a},e}(),b=function(){var t=[],r=0,e={getBuffer:function(){return t},getAt:function(r){var e=Math.floor(r/8);return 1==(t[e]>>>7-r%8&1)},put:function(t,r){for(var n=0;n<r;n+=1)e.putBit(1==(t>>>r-n-1&1))},getLengthInBits:function(){return r},putBit:function(e){var n=Math.floor(r/8);t.length<=n&&t.push(0),e&&(t[n]|=128>>>r%8),r+=1}};return e},M=function(t){var r=a,e=t,n={getMode:function(){return r},getLength:function(t){return e.length},write:function(t){for(var r=e,n=0;n+2<r.length;)t.put(o(r.substring(n,n+3)),10),n+=3;n<r.length&&(r.length-n==1?t.put(o(r.substring(n,n+1)),4):r.length-n==2&&t.put(o(r.substring(n,n+2)),7))}},o=function(t){for(var r=0,e=0;e<t.length;e+=1)r=10*r+i(t.charAt(e));return r},i=function(t){if(\"0\"<=t&&t<=\"9\")return t.charCodeAt(0)-\"0\".charCodeAt(0);throw\"illegal char :\"+t};return n},x=function(t){var r=u,e=t,n={getMode:function(){return r},getLength:function(t){return e.length},write:function(t){for(var r=e,n=0;n+1<r.length;)t.put(45*o(r.charAt(n))+o(r.charAt(n+1)),11),n+=2;n<r.length&&t.put(o(r.charAt(n)),6)}},o=function(t){if(\"0\"<=t&&t<=\"9\")return t.charCodeAt(0)-\"0\".charCodeAt(0);if(\"A\"<=t&&t<=\"Z\")return t.charCodeAt(0)-\"A\".charCodeAt(0)+10;switch(t){case\" \":return 36;case\"$\":return 37;case\"%\":return 38;case\"*\":return 39;case\"+\":return 40;case\"-\":return 41;case\".\":return 42;case\"/\":return 43;case\":\":return 44;default:throw\"illegal char :\"+t}};return n},m=function(r){var e=f,n=t.stringToBytes(r),o={getMode:function(){return e},getLength:function(t){return n.length},write:function(t){for(var r=0;r<n.length;r+=1)t.put(n[r],8)}};return o},L=function(r){var e=c,n=t.stringToBytesFuncs.SJIS;if(!n)throw\"sjis not supported.\";!function(){var t=n(\"\u53cb\");if(2!=t.length||38726!=(t[0]<<8|t[1]))throw\"sjis not supported.\"}();var o=n(r),i={getMode:function(){return e},getLength:function(t){return~~(o.length/2)},write:function(t){for(var r=o,e=0;e+1<r.length;){var n=(255&r[e])<<8|255&r[e+1];if(33088<=n&&n<=40956)n-=33088;else{if(!(57408<=n&&n<=60351))throw\"illegal char at \"+(e+1)+\"/\"+n;n-=49472}n=192*(n>>>8&255)+(255&n),t.put(n,13),e+=2}if(e<r.length)throw\"illegal char at \"+(e+1)}};return i},D=function(){var t=[],r={writeByte:function(r){t.push(255&r)},writeShort:function(t){r.writeByte(t),r.writeByte(t>>>8)},writeBytes:function(t,e,n){e=e||0,n=n||t.length;for(var o=0;o<n;o+=1)r.writeByte(t[o+e])},writeString:function(t){for(var e=0;e<t.length;e+=1)r.writeByte(t.charCodeAt(e))},toByteArray:function(){return t},toString:function(){var r=\"\";r+=\"[\";for(var e=0;e<t.length;e+=1)e>0&&(r+=\",\"),r+=t[e];return r+=\"]\"}};return r},S=function(t){var r=t,e=0,n=0,o=0,i={read:function(){for(;o<8;){if(e>=r.length){if(0==o)return-1;throw\"unexpected end of file./\"+o}var t=r.charAt(e);if(e+=1,\"=\"==t)return o=0,-1;t.match(/^\\s$/)||(n=n<<6|a(t.charCodeAt(0)),o+=6)}var i=n>>>o-8&255;return o-=8,i}},a=function(t){if(65<=t&&t<=90)return t-65;if(97<=t&&t<=122)return t-97+26;if(48<=t&&t<=57)return t-48+52;if(43==t)return 62;if(47==t)return 63;throw\"c:\"+t};return i},I=function(t,r,e){for(var n=function(t,r){var e=t,n=r,o=new Array(t*r),i={setPixel:function(t,r,n){o[r*e+t]=n},write:function(t){t.writeString(\"GIF87a\"),t.writeShort(e),t.writeShort(n),t.writeByte(128),t.writeByte(0),t.writeByte(0),t.writeByte(0),t.writeByte(0),t.writeByte(0),t.writeByte(255),t.writeByte(255),t.writeByte(255),t.writeString(\",\"),t.writeShort(0),t.writeShort(0),t.writeShort(e),t.writeShort(n),t.writeByte(0);var r=a(2);t.writeByte(2);for(var o=0;r.length-o>255;)t.writeByte(255),t.writeBytes(r,o,255),o+=255;t.writeByte(r.length-o),t.writeBytes(r,o,r.length-o),t.writeByte(0),t.writeString(\";\")}},a=function(t){for(var r=1<<t,e=1+(1<<t),n=t+1,i=u(),a=0;a<r;a+=1)i.add(String.fromCharCode(a));i.add(String.fromCharCode(r)),i.add(String.fromCharCode(e));var f,c,g,l=D(),h=(f=l,c=0,g=0,{write:function(t,r){if(t>>>r!=0)throw\"length over\";for(;c+r>=8;)f.writeByte(255&(t<<c|g)),r-=8-c,t>>>=8-c,g=0,c=0;g|=t<<c,c+=r},flush:function(){c>0&&f.writeByte(g)}});h.write(r,n);var s=0,v=String.fromCharCode(o[s]);for(s+=1;s<o.length;){var d=String.fromCharCode(o[s]);s+=1,i.contains(v+d)?v+=d:(h.write(i.indexOf(v),n),i.size()<4095&&(i.size()==1<<n&&(n+=1),i.add(v+d)),v=d)}return h.write(i.indexOf(v),n),h.write(e,n),h.flush(),l.toByteArray()},u=function(){var t={},r=0,e={add:function(n){if(e.contains(n))throw\"dup key:\"+n;t[n]=r,r+=1},size:function(){return r},indexOf:function(r){return t[r]},contains:function(r){return void 0!==t[r]}};return e};return i}(t,r),o=0;o<r;o+=1)for(var i=0;i<t;i+=1)n.setPixel(i,o,e(i,o));var a=D();n.write(a);for(var u=function(){var t=0,r=0,e=0,n=\"\",o={},i=function(t){n+=String.fromCharCode(a(63&t))},a=function(t){if(t<0);else{if(t<26)return 65+t;if(t<52)return t-26+97;if(t<62)return t-52+48;if(62==t)return 43;if(63==t)return 47}throw\"n:\"+t};return o.writeByte=function(n){for(t=t<<8|255&n,r+=8,e+=1;r>=6;)i(t>>>r-6),r-=6},o.flush=function(){if(r>0&&(i(t<<6-r),t=0,r=0),e%3!=0)for(var o=3-e%3,a=0;a<o;a+=1)n+=\"=\"},o.toString=function(){return n},o}(),f=a.toByteArray(),c=0;c<f.length;c+=1)u.writeByte(f[c]);return u.flush(),\"data:image/gif;base64,\"+u};return t}();qrcode.stringToBytesFuncs[\"UTF-8\"]=function(t){return function(t){for(var r=[],e=0;e<t.length;e++){var n=t.charCodeAt(e);n<128?r.push(n):n<2048?r.push(192|n>>6,128|63&n):n<55296||n>=57344?r.push(224|n>>12,128|n>>6&63,128|63&n):(e++,n=65536+((1023&n)<<10|1023&t.charCodeAt(e)),r.push(240|n>>18,128|n>>12&63,128|n>>6&63,128|63&n))}return r}(t)},function(t){\"function\"==typeof define&&define.amd?define([],t):\"object\"==typeof exports&&(module.exports=t())}(function(){return qrcode});";
