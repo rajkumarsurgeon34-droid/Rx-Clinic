@@ -1,0 +1,18 @@
+name: Server safety tests
+# Runs the server on a temporary test database with invented patients. Nothing touches the live clinic.
+on:
+  pull_request:
+    paths: ["server/**", ".github/workflows/server-tests.yml"]
+  push:
+    branches: [main, master]
+    paths: ["server/**"]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: "22" }
+      - run: node --experimental-sqlite --test server/test/safety.test.mjs
