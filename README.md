@@ -113,3 +113,13 @@ OpenMed is Apache-2.0 (Copyright Maziyar Panahi); see `server/public/openmed/NOT
 ## Credits
 
 The Emergency, General store and Medical records modules follow the design of [Danphe EMR](https://github.com/opensource-emr/hospital-management-emr) (MIT licence). They were written fresh for Rx Clinic; no Danphe code is included.
+
+## Safety rules in the server
+
+- **Allergy stop:** a medicine that matches a recorded allergy (patient flag or check-in history) is not sent to the pharmacy or added to an inpatient chart until the doctor gives a reason. The reason is kept. Rules and Indian brand names are in `server/safety.js`.
+- **Earlier versions are kept:** issued prescriptions, reports, final discharge summaries, birth, death and emergency records. Doctors open them with **Earlier versions**.
+- **Critical results** stay at the top of the doctor's screen until confirmed.
+- **Saving together:** each record has a version number, so two people saving at once do not erase each other.
+- **Sign-in codes** open only the records that carry the mobile or email the code was sent to.
+
+Tests: `node --experimental-sqlite --test server/test/safety.test.mjs` (invented patients, temporary database).

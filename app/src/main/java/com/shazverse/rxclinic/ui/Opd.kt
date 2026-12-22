@@ -241,6 +241,7 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
     val busy = remember { mutableStateMapOf<String, Boolean>() }
     val errs = remember { mutableStateMapOf<String, String>() }
     var saveMsg by remember { mutableStateOf<String?>(null) }
+    var allergyStop by remember { mutableStateOf<String?>(null) }
     var newDrug by remember { mutableStateOf("") }
     var newAdvice by remember { mutableStateOf("") }
     val orders = remember { mutableStateListOf<JSONObject>() }
@@ -333,7 +334,7 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
             .put("surgeryPlan", surgery).put("physio", physio).put("psych", psych).put("review", review).put("reviewNote", reviewNote)
     }
 
-    fun save(newStatus: String? = null, withRx: Boolean = false, quiet: Boolean = false) = scope.launch {
+    fun save(newStatus: String? = null, withRx: Boolean = false, quiet: Boolean = false, override: String = "") = scope.launch {
         saveMsg = null
         try {
             val patch = JSONObject().put("work", workJson())
@@ -344,14 +345,34 @@ fun CaseScreen(vm: CallViewModel, visitId: String, onBack: () -> Unit) {
                 .put("advice", JSONArray(advice.toList())).put("dx", finalDx.ifBlank { provisional })
                 .put("review", review).put("reviewNote", reviewNote).put("surgery", surgery).put("physio", physio).put("psych", psych)
                 .put("sentAt", System.currentTimeMillis()).put("doctor", vm.prefs.doctorName))
-            api.saveVisit(session, visitId, patch)
+            api.saveVisit(session, visitId, patch, override)
             if (st != null) status = st
             saveMsg = if (withRx) "Prescription saved and sent to the pharmacy." else "Saved."
             if (!quiet) Toast.makeText(context, saveMsg, Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             saveMsg = e.message ?: "Couldn't save"
+            // The server stops a medicine that matches a recorded allergy until the doctor gives a reason.
+            if (withRx && saveMsg?.startsWith("Allergy conflict") == true) { allergyStop = saveMsg; return@launch }
             Toast.makeText(context, "Not saved: $saveMsg", Toast.LENGTH_LONG).show()
         }
+    }
+
+    allergyStop?.let { msg ->
+        var reason by remember(msg) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { allergyStop = null },
+            title = { Text("Allergy warning", color = Ui.Red, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(msg.removePrefix("Allergy conflict: "))
+                    OutlinedTextField(reason, { reason = it }, label = { Text("Reason for continuing (kept in the record)") }, modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = { TextButton(onClick = { allergyStop = null }) { Text("Go back and change") } },
+            dismissButton = {
+                TextButton(enabled = reason.trim().length >= 3, onClick = { allergyStop = null; save("sent", withRx = true, override = reason.trim()) }) { Text("Continue with this reason", color = Ui.Red) }
+            },
+        )
     }
 
     fun runAi(key: String, prompt: () -> String, apply: (JSONObject) -> Unit) {

@@ -133,8 +133,11 @@ class Api(private val baseUrl: String) {
     suspend fun visit(session: String, id: String): JSONObject =
         post("/api/doctor/visit", JSONObject().put("session", session).put("id", id)).getJSONObject("visit")
 
-    suspend fun saveVisit(session: String, id: String, patch: JSONObject) {
-        post("/api/doctor/visit/save", JSONObject().put("session", session).put("id", id).put("patch", patch))
+    /** [override]: the doctor's reason for prescribing against a recorded allergy (kept with the visit). */
+    suspend fun saveVisit(session: String, id: String, patch: JSONObject, override: String = "") {
+        val body = JSONObject().put("session", session).put("id", id).put("patch", patch)
+        if (override.isNotBlank()) body.put("override", override)
+        post("/api/doctor/visit/save", body)
     }
 
     /**

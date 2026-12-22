@@ -23,11 +23,16 @@ const ID_RE = /^[a-z0-9-]{3,64}$/;
 const ROOM_RE = /^rx-[a-z0-9]{16}$/;
 
 import { drugLookup, drugInfo, allergyCheck, DRUG_CORE, coreFor, corePublic, fdaLabelText } from "./drugs.js";
+import { BRANDS, ALLERGY_GROUPS, allergyHits, allergyNotes } from "./safety.js";
 
 // ---------- small helpers ----------
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
+}
+/** Somebody else saved the same record between our read and our write. */
+class ConflictError extends HttpError {
+  constructor() { super(409, "Someone else saved this record at the same moment. Nothing was lost: please press save again."); }
 }
 
 function json(data, status = 200) {
@@ -129,6 +134,8 @@ async function db(env) {
     ]);
     // Older databases: add the patient link to appointments (fails harmlessly once it exists).
     try { await env.DB.prepare("ALTER TABLE appointments ADD COLUMN patient_id TEXT").run(); } catch { /* already there */ }
+    // Version number of each record, so two people saving at once can't erase each other's entry.
+    try { await env.DB.prepare("ALTER TABLE docs ADD COLUMN rev INTEGER NOT NULL DEFAULT 0").run(); } catch { /* already there */ }
     schemaReady = true;
   }
   return env.DB;
@@ -239,12 +246,12 @@ async function clinicInfo(env) { return Object.assign({}, DEFAULT_CLINIC, await 
 /** True once the admin has signed in with the new accounts and changed the starting password. */
 async function accountsReady(env) { return !!(await getSetting(env, "accounts_ready", false)); }
 
-/** First run: create the admin account (admin / admin123, must be changed at first sign-in). */
+/** First run: create the admin account (admin / the ADMIN_RESET_CODE secret if it is set, else admin123; must be changed at first sign-in). */
 async function ensureAdmin(env) {
   const row = await (await db(env)).prepare("SELECT id FROM docs WHERE coll = 'users' LIMIT 1").first();
   if (row) return;
   await putDoc(env, "users", "admin", {
-    username: "admin", name: "Administrator", role: "admin", passHash: await hashPassword("admin123"),
+    username: "admin", name: "Administrator", role: "admin", passHash: await hashPassword(String(env.ADMIN_RESET_CODE || "").length >= 8 ? String(env.ADMIN_RESET_CODE) : "admin123"),
     mustChange: true, active: true, ver: 0, created: Date.now(), createdBy: "setup",
   });
 }
@@ -295,7 +302,7 @@ async function makeCardId(env, p) {
   }
   throw new HttpError(500, "Could not make a health card ID");
 }
-async function ensureCard(env, id, p) { if (!p.card) { p.card = await makeCardId(env, p); await putDoc(env, "patients", id, p); } return p.card; }
+async function ensureCard(env, id, p) { if (!p.card) { const card = await makeCardId(env, p); p.card = (await mutateDoc(env, "patients", id, (x) => { x.card = x.card || card; }))?.card || card; } return p.card; }
 // ABHA (Ayushman Bharat Health Account): 14-digit number shown as XX-XXXX-XXXX-XXXX, and an ABHA address like name@abdm.
 function validAbha(v) { const d = String(v || "").replace(/\D/g, ""); if (!d) return ""; if (d.length !== 14) throw new HttpError(400, "ABHA number has 14 digits"); return d.slice(0, 2) + "-" + d.slice(2, 6) + "-" + d.slice(6, 10) + "-" + d.slice(10); }
 function validAbhaAddr(v) { const a = String(v || "").trim().toLowerCase(); if (!a) return ""; const x = a.includes("@") ? a : a + "@abdm"; if (!/^[a-z0-9._]{4,32}@(abdm|sbx)$/.test(x)) throw new HttpError(400, "ABHA address looks like name@abdm"); return x; }
@@ -349,10 +356,21 @@ async function patientsForLogin(env, login) {
   if (cm) return listDocs(env, "patients", "json_extract(data, '$.card') = ?", ["RXH-" + cm[1].slice(0, 4) + "-" + cm[1].slice(4)]);
   if (/^[^@\s]+@[^@\s]+$/.test(String(login || "").trim())) return listDocs(env, "patients", "json_extract(data, '$.email') = ?", [String(login).trim().toLowerCase()]);
   const d = t.replace(/\D/g, "");
-  if (d.length === 12) { const p = validAadhaar(d) ? await patientByAadhaar(env, d) : null; return p ? [p] : []; }
+  if (d.length === 12 && validAadhaar(d)) { const p = await patientByAadhaar(env, d); if (p) return [p]; } // else a mobile typed as 91XXXXXXXXXX
   if (d.length >= 10) return listDocs(env, "patients", "json_extract(data, '$.phone') = ?", [d.slice(-10)]);
   return [];
 }
+
+/** One spelling for every way of typing the same login, so a lock can't be avoided by adding zeros or dashes. */
+function sameLogin(login) {
+  const t = String(login || "").trim().toUpperCase().replace(/[\s-]/g, "");
+  if (/^RX/.test(t) || /@/.test(t)) return t;
+  const d = t.replace(/\D/g, "");
+  return d.length === 12 && validAadhaar(d) ? "A" + d : d.length >= 10 ? d.slice(-10) : t;
+}
+
+/** The mobile number was confirmed: by a code sent to it, or typed by the hospital desk. A patient's own typing is not proof. */
+function phoneProven(p) { return !!p.phone && (p.phoneOk !== undefined ? p.phoneOk === p.phone : p.createdBy !== "self"); }
 
 async function patientHistory(env, pid) {
   const visits = (await listDocs(env, "visits", "json_extract(data, '$.patient.id') = ?", [pid])).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 50);
@@ -779,8 +797,7 @@ async function remindVisit(env, id, v, by) {
     if (!r.ok) throw new HttpError(502, "WhatsApp reminder failed");
     v.remind.log = (v.remind.log || []).concat([{ kind: "whatsapp", status: "sent", at: Date.now(), by }]).slice(-10);
   } else throw new HttpError(400, "Reminder calls are not set up: add TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_FROM in the worker settings");
-  v.follow = { status: "called", note: "Automatic reminder", log: (v.follow?.log || []).concat([{ status: "called", note: "Automatic reminder", by, at: Date.now() }]).slice(-20) };
-  await putDoc(env, "visits", id, v);
+  await mutateDoc(env, "visits", id, (x) => { x.remind = v.remind; x.follow = { status: "called", note: "Automatic reminder", log: (x.follow?.log || []).concat([{ status: "called", note: "Automatic reminder", by, at: Date.now() }]).slice(-20) }; });
 }
 
 /** Daily run: reminders for reviews due tomorrow (each visit once). */
@@ -1145,14 +1162,79 @@ async function putFileR2(env, id, b64, type) {
   return key;
 }
 
+// Remembers the version and the original text of every record read, for safe saving and for the history.
+const READ = new WeakMap();
 async function getDoc(env, coll, id) {
-  const r = await (await db(env)).prepare("SELECT data FROM docs WHERE coll = ? AND id = ?").bind(coll, id).first();
-  return r ? JSON.parse(r.data) : null;
+  const r = await (await db(env)).prepare("SELECT data, rev FROM docs WHERE coll = ? AND id = ?").bind(coll, id).first();
+  if (!r) return null;
+  const doc = JSON.parse(r.data);
+  if (doc && typeof doc === "object") READ.set(doc, { coll, id, rev: Number(r.rev) || 0, raw: r.data });
+  return doc;
 }
 
+/** Saves a record. In a strict request (see ONE_RECORD) it is refused if someone saved it after we read it. */
 async function putDoc(env, coll, id, data) {
-  await (await db(env)).prepare("INSERT INTO docs (coll, id, data, updated) VALUES (?, ?, ?, ?) ON CONFLICT(coll, id) DO UPDATE SET data = excluded.data, updated = excluded.updated")
+  const D = await db(env), seen = READ.get(data);
+  if (env.strict && seen && seen.coll === coll && seen.id === id) {
+    const w = await D.prepare("UPDATE docs SET data = ?, updated = ?, rev = rev + 1 WHERE coll = ? AND id = ? AND rev = ?")
+      .bind(JSON.stringify(data), Date.now(), coll, id, seen.rev).run();
+    if (!w.meta.changes) throw new ConflictError();
+    seen.rev++;
+    return;
+  }
+  await D.prepare("INSERT INTO docs (coll, id, data, updated) VALUES (?, ?, ?, ?) ON CONFLICT(coll, id) DO UPDATE SET data = excluded.data, updated = excluded.updated, rev = docs.rev + 1")
     .bind(coll, id, JSON.stringify(data), Date.now()).run();
+}
+
+const pause = (n) => new Promise((ok) => setTimeout(ok, 15 + Math.random() * 40 * (n + 1)));
+/** Changes a record safely inside a longer job: reads it fresh, applies [fn], and tries again if someone else saved first. */
+async function mutateDoc(env, coll, id, fn) {
+  const strict = Object.create(env, { strict: { value: true } });
+  for (let n = 0; ; n++) {
+    const doc = await getDoc(env, coll, id);
+    if (!doc) return null;
+    fn(doc);
+    try { await putDoc(strict, coll, id, doc); return doc; }
+    catch (e) { if (!(e instanceof ConflictError) || n >= 7) throw e; await pause(n); }
+  }
+}
+
+/** Requests that change one record. On a clash they are simply run again on the newest version. */
+const ONE_RECORD = new Set(["/api/doctor/visit/save", "/api/nurse/vitals", "/api/hmis/vitals", "/api/hmis/note", "/api/hmis/complaints", "/api/hmis/labvalues", "/api/hmis/flags", "/api/hmis/ip/record",
+  "/api/hmis/request/update", "/api/pharmacy/dispense", "/api/orders/update", "/api/ip/update", "/api/followups/update", "/api/referral/save", "/api/patient/update", "/api/patients/update", "/api/bills/pay", "/api/critical/ack"]);
+
+// ---------- history: earlier versions are kept, never overwritten ----------
+/** Keeps the record as it was before this change. [keys] = only these parts. Safe to run twice (same version, same entry). */
+async function keepOld(env, doc, why, me, keys) {
+  const seen = READ.get(doc);
+  if (!seen) return;
+  const old = JSON.parse(seen.raw);
+  const data = keys ? Object.fromEntries(keys.filter((k) => k in old).map((k) => [k, old[k]])) : old;
+  await (await db(env)).prepare("INSERT OR IGNORE INTO docs (coll, id, data, updated) VALUES ('history', ?, ?, ?)")
+    .bind(`${seen.coll}:${seen.id}:${why}:${String(seen.rev).padStart(8, "0")}`, JSON.stringify({ why, at: Date.now(), by: me?.user?.name || me?.role || "", role: me?.role || "", data }), Date.now()).run();
+}
+async function readHistory(env, coll, id, why) {
+  const from = `${coll}:${id}:${why}:`;
+  const rows = (await (await db(env)).prepare("SELECT data FROM docs WHERE coll = 'history' AND id >= ? AND id < ? ORDER BY id DESC LIMIT 100").bind(from, from + "~").all()).results || [];
+  return rows.map((x) => JSON.parse(x.data));
+}
+/** A long list keeps its newest [max] entries in the record; the full list goes to the history first. */
+async function capped(env, doc, key, list, max, me) {
+  if (list.length <= max) return list;
+  await keepOld(env, doc, "full-" + key, me, [key]);
+  return list.slice(-max);
+}
+
+// ---------- allergy check before a medicine is ordered ----------
+/** Everything recorded about a patient's allergies: the allergy flag and what was said at each check-in. */
+async function patientAllergy(env, pid, p) {
+  if (!pid) return "";
+  if (!p) p = await getDoc(env, "patients", pid);
+  const said = (await (await db(env)).prepare("SELECT json_extract(data, '$.caseSheet.past.allergies') AS a FROM docs WHERE coll = 'visits' AND json_extract(data, '$.patient.id') = ?").bind(pid).all()).results || [];
+  return allergyNotes(p?.allergy, said.map((x) => x.a));
+}
+function allergyStop(hits) {
+  return new HttpError(409, "Allergy conflict: " + hits.map((h) => h.msg).join(" ") + " Change the medicine, or give a reason to continue.");
 }
 
 function visitSummary(id, v) {
@@ -1333,7 +1415,7 @@ function useBatches(s, delta) {
 // ---------- notifications ----------
 async function notify(env, n) {
   // n: { to: "role:doctor" | "user:<name>", title, body, link }
-  await putDoc(env, "notifications", crypto.randomUUID(), { to: clean(n.to, 100), title: clean(n.title, 120), body: clean(n.body, 400), link: clean(n.link, 120), at: Date.now(), readBy: [] });
+  await putDoc(env, "notifications", crypto.randomUUID(), { to: clean(n.to, 100), title: clean(n.title, 120), body: clean(n.body, 400), link: clean(n.link, 120), at: Date.now(), readBy: [], ...(n.critical ? { critical: true, orderId: n.orderId || "" } : {}) });
 }
 
 // ---------- simple records (expenses, suppliers, insurance, home care, camps, wards, goals, branches, packages) ----------
@@ -1358,6 +1440,7 @@ const REC = {
   births: { read: ["doctor", "staff", "billing"], write: ["doctor", "staff"], feature: "mrd" },
   deaths: { read: ["doctor", "staff", "billing"], write: ["doctor"], feature: "mrd" },
 };
+const KEEP = new Set(["births", "deaths", "er", "homevisits", "campregs"]); // clinical and legal records: earlier versions are kept
 const STORE_DEPTS = ["Wards", "OPD", "Emergency", "Theatre", "Lab", "Diagnostics", "Pharmacy", "Housekeeping", "Kitchen", "Office", "Maintenance"];
 function sanitize(v, depth = 0) {
   if (depth > 5) return null;
@@ -1622,14 +1705,15 @@ async function handle(request, env) {
     case "/api/patient/login": {
       await rateLimit(env, request, "plogin", 30, 15);
       const login = String(body.login || "").trim();
-      const lockKey = "p:" + login.toUpperCase().replace(/\s/g, "");
-      await checkLock(env, lockKey);
       const found = (await patientsForLogin(env, login)).filter((p) => p.passHash && p.active !== false);
+      // Lock the patient, not the way the login was typed (the login itself may be an Aadhaar number, so keep only its keyed hash).
+      const locks = found.length ? found.map((p) => "pid:" + p.id) : ["p:" + b64url(await hmac(secret(env), "login:" + sameLogin(login)))];
+      for (const k of locks) await checkLock(env, k);
       const ok = [];
       for (const p of found) if (await checkPassword(body.password, p.passHash)) ok.push(p);
-      if (!ok.length) { await noteFail(env, lockKey); throw new HttpError(401, "Wrong Patient ID / mobile / Aadhaar or password"); }
+      if (!ok.length) { for (const k of locks) await noteFail(env, k); throw new HttpError(401, "Wrong Patient ID / mobile / Aadhaar or password"); }
       if (ok.length > 1) throw new HttpError(409, "More than one patient uses this mobile number. Sign in with your Patient ID.");
-      await clearFail(env, lockKey);
+      await clearFail(env, "pid:" + ok[0].id);
       const p = ok[0];
       return json({ patient: publicPatient(p.id, p), session: await makeSession(env, "patient", p.id, p.ver || 0, 24 * 30) });
     }
@@ -1658,35 +1742,42 @@ async function handle(request, env) {
       const channel = ["sms", "whatsapp", "email"].includes(body.channel) ? body.channel : "sms";
       const ready = { sms: twilioReady(env) || !!env.MSG91_AUTHKEY, whatsapp: !!(env.WHATSAPP_TOKEN && env.WHATSAPP_PHONE_ID), email: !!(env.RESEND_API_KEY && env.EMAIL_FROM) };
       if (!ready[channel]) throw new HttpError(503, channel === "email" ? "Email codes are not set up at this hospital yet. Use mobile, or ask the desk." : channel === "whatsapp" ? "WhatsApp codes are not set up at this hospital yet." : "SMS codes are not set up at this hospital yet. Try WhatsApp or email.");
-      const key = "otp:" + b64url(await hmac(secret(env), "otp:" + login.toUpperCase().replace(/[\s-]/g, "")));
+      const key = "otp:" + b64url(await hmac(secret(env), "otp:" + sameLogin(login)));
       // Same reply whether or not the patient exists, so the form cannot be used to find out who is registered.
       const generic = { sent: true, to: channel === "email" ? "your registered email" : "your registered mobile" };
       if (!found.length) return json(generic);
-      const phone = found[0].phone, email = found.find((p) => p.email)?.email || "";
-      if (channel === "email" ? !email : !phone) throw new HttpError(400, channel === "email" ? "No email is registered for this patient. Use mobile, or add an email at the desk." : "No mobile number is registered for this patient.");
+      // The code proves one mobile number or one email address, so it opens only the records that carry exactly that one.
+      const field = channel === "email" ? "email" : "phone";
+      const typed = field === "email" ? login.toLowerCase() : digits(login);
+      const contacts = [...new Set(found.map((p) => p[field]).filter(Boolean))];
+      if (!contacts.length) throw new HttpError(400, field === "email" ? "No email is registered for this patient. Use mobile, or add an email at the desk." : "No mobile number is registered for this patient.");
+      const to = contacts.includes(typed) ? typed : contacts.length === 1 ? contacts[0] : "";
+      if (!to) throw new HttpError(409, "More than one patient matches. Use your Patient ID or health card ID.");
       const code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
       const c = clinicInfo ? await clinicInfo(env).catch(() => ({})) : {};
       const text = `${code} is your ${c.name || "Rx Clinic"} code to see your reports. It is valid for 10 minutes. Do not share it with anyone.`;
-      await sendCode(env, channel, channel === "email" ? email : phone, text, code, c.name || "Rx Clinic");
-      await putDoc(env, "otp", key, { hash: b64url(await hmac(secret(env), "code:" + code)), exp: Date.now() + 10 * 60000, tries: 0 });
-      return json({ sent: true, to: channel === "email" ? maskEmail(email) : "XXXXXX" + String(phone).slice(-4) });
+      await sendCode(env, channel, to, text, code, c.name || "Rx Clinic");
+      await putDoc(env, "otp", key, { hash: b64url(await hmac(secret(env), "code:" + code)), field, to, exp: Date.now() + 10 * 60000, tries: 0 });
+      return json({ sent: true, to: field === "email" ? maskEmail(to) : "XXXXXX" + String(to).slice(-4) });
     }
 
     case "/api/patient/otp/verify": {
       await rateLimit(env, request, "potpv", 30, 15);
       const login = String(body.login || "").trim();
-      const key = "otp:" + b64url(await hmac(secret(env), "otp:" + login.toUpperCase().replace(/[\s-]/g, "")));
+      const key = "otp:" + b64url(await hmac(secret(env), "otp:" + sameLogin(login)));
       const o = await getDoc(env, "otp", key);
-      if (!o || o.exp < Date.now()) throw new HttpError(401, "The code has expired. Ask for a new one.");
+      if (!o || !o.to || o.exp < Date.now()) throw new HttpError(401, "The code has expired. Ask for a new one.");
       if (o.tries >= 5) throw new HttpError(429, "Too many wrong codes. Ask for a new one.");
-      if (b64url(await hmac(secret(env), "code:" + String(body.code || "").trim())) !== o.hash) { o.tries++; await putDoc(env, "otp", key, o); throw new HttpError(401, "Wrong code"); }
-      const found = (await patientsForLogin(env, login)).filter((p) => p.active !== false);
+      if (!safeEqual(b64url(await hmac(secret(env), "code:" + String(body.code || "").trim())), o.hash)) { await mutateDoc(env, "otp", key, (x) => { x.tries++; }); throw new HttpError(401, "Wrong code"); }
+      // Only the records that carry the mobile or email the code was sent to.
+      const found = (await patientsForLogin(env, login)).filter((p) => p.active !== false && p[o.field] === o.to);
       if (found.length > 1 && !body.pick) return json({ choose: found.map((p) => ({ id: p.id, name: p.name, age: p.age || "", sex: p.sex || "" })) });
-      const p = body.pick ? found.find((x) => x.id === String(body.pick)) : found[0];
-      if (!p) throw new HttpError(404, "Patient not found");
+      const hit = body.pick ? found.find((x) => x.id === String(body.pick)) : found[0];
+      if (!hit) throw new HttpError(404, "Patient not found");
       await D.prepare("DELETE FROM docs WHERE coll = 'otp' AND id = ?").bind(key).run();
-      await ensureCard(env, p.id, p);
-      return json({ patient: publicPatient(p.id, p), session: await makeSession(env, "patient", p.id, p.ver || 0, 24 * 7) });
+      const card = hit.card || (await makeCardId(env, hit));
+      const p = await mutateDoc(env, "patients", hit.id, (x) => { x.card = x.card || card; if (o.field === "phone") x.phoneOk = o.to; });
+      return json({ patient: publicPatient(hit.id, p), session: await makeSession(env, "patient", hit.id, p.ver || 0, 24 * 7) });
     }
 
     case "/api/patient/reports": {
@@ -1708,7 +1799,7 @@ async function handle(request, env) {
       const s = await requirePatient(env, body.session);
       if (!s.user.card) await ensureCard(env, s.uid, s.user);
       const appts = (await D.prepare("SELECT * FROM appointments WHERE patient_id = ? OR (patient_id IS NULL AND phone = ? AND lower(name) = lower(?)) ORDER BY date DESC, time DESC LIMIT 30")
-        .bind(s.uid, s.user.phone || "-", s.user.name).all()).results || [];
+        .bind(s.uid, phoneProven(s.user) ? s.user.phone : "-", s.user.name).all()).results || [];
       const bills = (await listDocs(env, "bills", "json_extract(data, '$.patient.id') = ?", [s.uid])).filter((b) => b.status !== "cancelled")
         .sort((a, b) => b.created - a.created).slice(0, 50).map((b) => ({ id: b.id, no: b.no, dept: b.dept, deptName: b.deptName, date: b.date, total: b.total, paid: b.paid, balance: b.balance, status: b.status, items: b.items.map((i) => ({ desc: i.desc, qty: i.qty, amount: i.amount })) }));
       return json({ patient: publicPatient(s.uid, s.user), visits: await patientHistory(env, s.uid), appointments: appts.map(publicAppt), bills });
@@ -1721,7 +1812,7 @@ async function handle(request, env) {
       if ("age" in body) p.age = clean(body.age, 3);
       if ("sex" in body) p.sex = clean(body.sex, 10);
       if ("address" in body) p.address = clean(body.address, 200);
-      if ("phone" in body) { const ph = digits(body.phone); if (ph && ph.length !== 10) throw new HttpError(400, "Enter a 10-digit mobile number"); p.phone = ph; }
+      if ("phone" in body) { const ph = digits(body.phone); if (ph && ph.length !== 10) throw new HttpError(400, "Enter a 10-digit mobile number"); if (ph !== p.phone) { if (p.phoneOk === undefined) p.phoneOk = phoneProven(p) ? p.phone : ""; p.phone = ph; } }
       if (body.aadhaar) {
         const n = normAadhaar(body.aadhaar);
         const old = await patientByAadhaar(env, n);
@@ -1776,7 +1867,7 @@ async function handle(request, env) {
       if (x.name) p.name = clean(x.name, 60);
       for (const k of ["age", "sex"]) if (k in x) p[k] = clean(x[k], k === "age" ? 3 : 10);
       if ("address" in x) p.address = clean(x.address, 200);
-      if ("phone" in x) { const ph = digits(x.phone); if (ph && ph.length !== 10) throw new HttpError(400, "Enter a 10-digit mobile number"); p.phone = ph; }
+      if ("phone" in x) { const ph = digits(x.phone); if (ph && ph.length !== 10) throw new HttpError(400, "Enter a 10-digit mobile number"); p.phone = ph; p.phoneOk = ph; } // typed by the desk
       if (x.aadhaar) {
         const n = normAadhaar(x.aadhaar);
         const old = await patientByAadhaar(env, n);
@@ -1913,7 +2004,7 @@ async function handle(request, env) {
         if (known && phone && known.phone === phone) pid = String(p.id).toUpperCase().trim();
       }
       if (!pid && phone) {
-        const same = (await listDocs(env, "patients", "json_extract(data, '$.phone') = ?", [phone])).filter((x) => x.name.trim().toLowerCase() === name.toLowerCase());
+        const same = (await listDocs(env, "patients", "json_extract(data, '$.phone') = ?", [phone])).filter((x) => phoneProven(x) && x.name.trim().toLowerCase() === name.toLowerCase());
         if (same.length === 1) pid = same[0].id;
       }
       if (!pid) {
@@ -1957,13 +2048,26 @@ async function handle(request, env) {
       const v = await getDoc(env, "visits", id);
       if (!v) throw new HttpError(404, "Visit not found");
       const patch = body.patch || {};
+      const wasStatus = v.status, rxText = (x) => JSON.stringify([x?.dx || "", x?.items || [], x?.advice || [], x?.review || ""]);
+      const rxChanged = "rx" in patch && rxText(v.rx) !== rxText(patch.rx), issued = ["sent", "dispensed"].includes(wasStatus);
+      if (rxChanged && issued) { await keepOld(env, v, "rx", me, ["rx", "status", "doctor", "dispensedAt"]); v.rxVersions = (v.rxVersions || 0) + 1; }
       for (const k of ["work", "rx", "caseSheet"]) if (k in patch) v[k] = patch[k];
       if (Array.isArray(patch.bodyMap)) v.bodyMap = patch.bodyMap.slice(0, 60).map((m) => ({ view: m.view === "back" ? "back" : "front", x: Math.max(0, Math.min(200, +m.x || 0)), y: Math.max(0, Math.min(436, +m.y || 0)), t: Math.max(0, Math.min(9, parseInt(m.t) || 0)), region: clean(m.region, 80), size: clean(m.size, 12), note: clean(m.note, 300) }));
       if (patch.voice) v.voice = { text: clean(patch.voice.text, 20000), at: Date.now(), by: me.user.name };
       if (patch.rx && me.uid !== "pin") v.doctor = { id: me.uid, name: me.user.name, qual: me.user.qual || "", reg: me.user.reg || "" };
       if (["waiting", "consult", "sent", "dispensed", "done"].includes(patch.status)) v.status = patch.status;
+      if ("rx" in patch && ["sent", "dispensed"].includes(v.status)) {
+        // Going to the pharmacy: stop at a recorded allergy unless the doctor gives a reason (kept with the visit).
+        const passed = new Set((v.rxOverrides || []).flatMap((o) => o.drugs || []));
+        const al = allergyNotes(await patientAllergy(env, v.patient?.id), v.caseSheet?.past?.allergies);
+        const hits = (Array.isArray(v.rx?.items) ? v.rx.items : []).flatMap((i) => allergyHits(String(i?.generic || ""), al).map((h) => ({ ...h, drug: String(i.generic).toLowerCase().trim() }))).filter((h) => h.level === "direct" && !passed.has(h.drug));
+        const reason = clean(body.override, 500);
+        if (hits.length && reason.length < 3) throw allergyStop(hits);
+        if (reason) v.rxOverrides = (v.rxOverrides || []).concat([{ at: Date.now(), by: me.user.name || me.role, reason, drugs: hits.map((h) => h.drug), warnings: hits.map((h) => h.msg).concat((Array.isArray(body.warnings) ? body.warnings : []).slice(0, 20).map((x) => clean(x, 300))) }]).slice(-30);
+      }
       if (JSON.stringify(v).length > 900000) throw new HttpError(413, "This case sheet is too large to save");
       await putDoc(env, "visits", id, v);
+      if (rxChanged && wasStatus === "dispensed") await notify(env, { to: "role:pharmacy", title: "Prescription changed after dispensing", body: `${v.patient?.name || ""} · token ${v.token} · by ${me.user.name || me.role}`, link: "" });
       return json({ ok: true, status: v.status });
     }
 
@@ -2007,23 +2111,41 @@ async function handle(request, env) {
     }
 
     case "/api/orders/update": {
-      await requireStaff(env, body.session, ["lab", "diagnostics"]);
+      const me = await requireUser(env, body.session, ["lab", "diagnostics"]);
       const id = String(body.id || "");
       const o = await getDoc(env, "orders", id);
       if (!o) throw new HttpError(404, "Order not found");
       const st = String(body.status || "");
       if (!["ordered", "collected", "scheduled", "reported"].includes(st)) throw new HttpError(400, "Invalid status");
+      const before = o.status === "reported";
+      if (before && st !== "reported") throw new HttpError(409, "This test is already reported. Send a corrected report instead.");
       o.status = st;
+      let alert = null;
       if (st === "collected" || st === "scheduled") o[st + "At"] = Date.now();
       if (st === "reported") {
-        o.result = clean(body.result, 6000);
-        o.impression = clean(body.impression, 2000);
-        if (!o.result && !o.impression) throw new HttpError(400, "Enter the report first");
-        o.reportedAt = Date.now();
-        await notify(env, { to: "role:doctor", title: `Report ready: ${o.test}`, body: `${o.patient?.name || ""} (${o.patient?.id || ""})`, link: o.visitId?.startsWith("ip:") ? "ip-" + o.visitId.slice(3) : "v-" + o.visitId });
+        const result = clean(body.result, 6000), impression = clean(body.impression, 2000);
+        if (!result && !impression) throw new HttpError(400, "Enter the report first");
+        const corrected = before && (result !== o.result || impression !== o.impression);
+        if (corrected) { await keepOld(env, o, "report", me, ["result", "impression", "reportedAt", "reportedBy", "critical"]); o.versions = (o.versions || 0) + 1; }
+        o.result = result; o.impression = impression;
+        o.reportedAt = Date.now(); o.reportedBy = me.user.name || me.role;
+        // Critical values: read every number in the report, or the bare number of a single test.
+        const vals = parseLabText(result);
+        if (!vals.length && /^\s*-?[\d.,]+\s*\S{0,14}\s*$/.test(result)) vals.push({ test: o.test, value: result.match(/-?[\d.,]+/)[0], unit: result.replace(/^\s*-?[\d.,]+\s*/, "").trim() });
+        o.critical = o.kind === "imaging" ? [] : vals.map((x) => compareLab(x.test, x.value, x.unit, o.patient?.sex)).filter((c) => c.flag === "critical").map((c) => `${c.name} ${c.value} ${c.unit || c.stdUnit}`.trim());
+        if (body.critical && !o.critical.length) o.critical = ["Marked critical by " + o.reportedBy];
+        alert = { corrected };
       }
       await putDoc(env, "orders", id, o);
-      return json({ ok: true });
+      if (alert) {
+        const crit = o.critical.length > 0, link = o.visitId?.startsWith("ip:") ? "ip-" + o.visitId.slice(3) : "v-" + o.visitId, who = `${o.patient?.name || ""} (${o.patient?.id || ""})`;
+        // A corrected report replaces any earlier critical alert for the same test.
+        if (alert.corrected) for (const n of await listDocs(env, "notifications", "json_extract(data, '$.orderId') = ?", [id])) if (n.critical && !n.ack) await mutateDoc(env, "notifications", n.id, (x) => { x.ack = { by: "Corrected report sent", at: Date.now() }; });
+        const msg = { title: `${crit ? "CRITICAL" : alert.corrected ? "Corrected report" : "Report ready"}: ${o.test}`, body: (crit ? o.critical.join(", ") + " · " : "") + who + (alert.corrected ? " · corrected report" : ""), link, critical: crit, orderId: id };
+        await notify(env, { to: "role:doctor", ...msg });
+        if (crit && o.visitId?.startsWith("ip:")) await notify(env, { to: "role:staff", ...msg, critical: false });
+      }
+      return json({ ok: true, critical: o.critical || [] });
     }
 
     // ----- pharmacy -----
@@ -2069,6 +2191,8 @@ async function handle(request, env) {
       const id = String(body.id || "");
       const v = await getDoc(env, "visits", id);
       if (!v) throw new HttpError(404, "Prescription not found");
+      if (v.status === "dispensed") return json({ ok: true });
+      if (v.status !== "sent" || !v.rx?.items?.length) throw new HttpError(409, "The doctor has not sent a prescription for this visit");
       v.status = "dispensed"; v.dispensedAt = Date.now();
       await putDoc(env, "visits", id, v);
       return json({ ok: true });
@@ -2150,6 +2274,7 @@ async function handle(request, env) {
       const id = typeof body.id === "string" && ID_RE.test(body.id) ? body.id : crypto.randomUUID();
       const old = (await getDoc(env, coll, id)) || { created: Date.now(), createdBy: me.user.name || me.role };
       const prior = Object.assign({}, old); // as saved, before this edit
+      if (KEEP.has(coll)) await keepOld(env, old, "edit", me);
       const doc = Object.assign(old, data, { updated: Date.now(), updatedBy: me.user.name || me.role });
       if (!doc.date) doc.date = clinicNow(env).date;
       if (coll === "claims" && !doc.no) doc.no = await nextNo(env, "claim", "CLM");
@@ -2178,7 +2303,10 @@ async function handle(request, env) {
     case "/api/rec/delete": {
       const coll = String(body.coll || ""), cfg = REC[coll];
       if (!cfg) throw new HttpError(400, "Unknown list");
-      await requireUser(env, body.session, cfg.write.length ? cfg.write : ["admin"]);
+      // Birth and death records are legal records: only the admin can remove one. A copy of anything removed is kept.
+      const me = await requireUser(env, body.session, cfg.write.length && !["births", "deaths"].includes(coll) ? cfg.write : ["admin"]);
+      const gone = await getDoc(env, coll, String(body.id || ""));
+      if (gone) await keepOld(env, gone, "deleted", me);
       await D.prepare("DELETE FROM docs WHERE coll = ? AND id = ?").bind(coll, String(body.id || "")).run();
       return json({ ok: true });
     }
@@ -2411,7 +2539,7 @@ async function handle(request, env) {
       const name = s2.user.name || "";
       const list = (await listDocs(env, "notifications", "json_extract(data, '$.at') >= ?", [Date.now() - 14 * 864e5]))
         .filter((n) => n.to === "role:" + s2.role || n.to === "user:" + name || (s2.role === "admin" && n.to.startsWith("role:")))
-        .sort((a, b) => b.at - a.at).slice(0, 60).map((n) => ({ id: n.id, title: n.title, body: n.body, link: n.link, at: n.at, read: (n.readBy || []).includes(s2.uid) }));
+        .sort((a, b) => b.at - a.at).slice(0, 60).map((n) => ({ id: n.id, title: n.title, body: n.body, link: n.link, at: n.at, read: (n.readBy || []).includes(s2.uid), critical: !!n.critical, ack: n.ack || null }));
       return json({ items: list, unread: list.filter((n) => !n.read).length });
     }
 
@@ -2420,6 +2548,23 @@ async function handle(request, env) {
       const ids = Array.isArray(body.ids) ? body.ids.slice(0, 100) : [];
       for (const id of ids) { const n = await getDoc(env, "notifications", String(id)); if (n && !(n.readBy || []).includes(s2.uid)) { n.readBy = (n.readBy || []).concat([s2.uid]).slice(-200); await putDoc(env, "notifications", String(id), n); } }
       return json({ ok: true });
+    }
+
+    case "/api/critical/ack": {
+      // A critical result stays on the doctor's screen until a doctor confirms seeing it.
+      const me = await requireUser(env, body.session, ["doctor"]);
+      const n = await getDoc(env, "notifications", String(body.id || ""));
+      if (!n || !n.critical) throw new HttpError(404, "Alert not found");
+      if (!n.ack) { n.ack = { by: me.user.name || me.role, at: Date.now() }; await putDoc(env, "notifications", String(body.id), n); }
+      return json({ ok: true, ack: n.ack });
+    }
+
+    case "/api/history/get": {
+      // Earlier versions of a prescription, a lab or imaging report, or a discharge summary.
+      const K = { rx: ["visits", "rx", ["doctor"]], order: ["orders", "report", ["doctor", "lab", "diagnostics"]], discharge: ["admissions", "discharge", ["doctor"]] }[String(body.kind || "")];
+      if (!K) throw new HttpError(400, "Unknown history");
+      await requireUser(env, body.session, K[2]);
+      return json({ versions: await readHistory(env, K[0], String(body.id || ""), K[1]) });
     }
 
     // ----- chat with patients -----
@@ -2475,7 +2620,7 @@ async function handle(request, env) {
       const stored = env.FILES ? { r2: await putFileR2(env, id, data, type) } : { data };
       const dc = body.dicom && typeof body.dicom === "object" ? Object.fromEntries(["modality", "bodyPart", "study", "series", "date", "size"].map((k) => [k, clean(body.dicom[k], 80)]).filter(([, x]) => x)) : null;
       await putDoc(env, "files", id, { name: clean(body.name, 120) || "report", type, ...stored, ...(dc ? { dicom: dc } : {}), patientId: String(body.patientId || "").toUpperCase(), orderId: clean(body.orderId, 64), visitId: clean(body.visitId, 64), at: Date.now(), by: me.user.name || me.role });
-      if (body.orderId) { const o = await getDoc(env, "orders", String(body.orderId)); if (o) { o.files = (o.files || []).concat([id]).slice(-10); await putDoc(env, "orders", String(body.orderId), o); } }
+      if (body.orderId) { const o = await getDoc(env, "orders", String(body.orderId)); if (o) await mutateDoc(env, "orders", String(body.orderId), (x) => { x.files = (x.files || []).concat([id]).slice(-30); });  }
       return json({ id });
     }
 
@@ -2553,7 +2698,7 @@ async function handle(request, env) {
       const orders = await listDocs(env, "orders", "json_extract(data, '$.visitId') = ?", ["ip:" + id]);
       const surgeries = (await listDocs(env, "requests", "json_extract(data, '$.type') = 'surgery'")).filter((r) => r.admissionId === id || (pid && r.patient?.id === pid && r.date >= new Date(a.admittedAt + 330 * 60000).toISOString().slice(0, 10)));
       const deptBills = await listDocs(env, "bills", "json_extract(data, '$.admissionId') = ?", [id]);
-      return json({ me: { name: me.user.name, role: me.role }, admission: a, patient: p ? publicPatient(pid, p) : a.patient, flags: { allergy: p?.allergy || "", remarks: p?.remarks || "" },
+      return json({ me: { name: me.user.name, role: me.role }, admission: a, patient: p ? publicPatient(pid, p) : a.patient, flags: { allergy: p?.allergy || "", remarks: p?.remarks || "" }, allergyAll: await patientAllergy(env, pid, p),
         account: await ipAccount(env, a), orders: orders.sort((x, y) => x.orderedAt - y.orderedAt), surgeries, history: pid ? (await patientHistory(env, pid)).slice(0, 10) : [],
         deptBills: deptBills.map((b) => ({ id: b.id, no: b.no, deptName: b.deptName, total: b.total, status: b.status })),
         finalBill: a.finalBillId ? Object.assign({ id: a.finalBillId }, await getDoc(env, "bills", a.finalBillId)) : null });
@@ -2566,6 +2711,8 @@ async function handle(request, env) {
       const a = await getDoc(env, "admissions", id);
       if (!a) throw new HttpError(404, "Admission not found");
       const by = me.user.name || me.role, at = Date.now(), kind = String(body.kind || "");
+      const open = a.status === "admitted";
+      if (!open && !["note", "discharge"].includes(kind)) throw new HttpError(409, "This patient is discharged. Only a late note or the discharge summary can be added.");
       const rid = () => randomFrom("abcdefghijkmnpqrstuvwxyz23456789", 8);
       const txt = (x, n = 4000) => clean(x, n);
       if (kind === "note") {
@@ -2573,16 +2720,18 @@ async function handle(request, env) {
         if (t !== "nursing" && me.role === "staff") throw new HttpError(403, "Nurses add nursing notes");
         const f = {};
         for (const [k, x] of Object.entries(body.fields || {}).slice(0, 20)) f[clean(k, 40)] = txt(x);
-        a.notes = (a.notes || []).concat([{ id: rid(), type: t, fields: f, at, by, role: me.role }]).slice(-300);
+        a.notes = await capped(env, a, "notes", (a.notes || []).concat([{ id: rid(), type: t, fields: f, at, by, role: me.role, ...(open ? {} : { late: true }) }]), 300, me);
       } else if (kind === "vitals") {
         const vit = {};
         for (const k of ["temp", "pulse", "bp", "rr", "spo2", "o2", "rbs", "pain", "intake", "output", "gcs"]) vit[k] = clean(body.vitals?.[k], 12);
-        a.vitalsLog = (a.vitalsLog || []).concat([{ at, by, vitals: vit, note: txt(body.note, 300) }]).slice(-500);
+        a.vitalsLog = await capped(env, a, "vitalsLog", (a.vitalsLog || []).concat([{ at, by, vitals: vit, note: txt(body.note, 300) }]), 500, me);
       } else if (kind === "drug") {
         if (me.role === "staff") throw new HttpError(403, "Only doctors order medicines");
         const d = body.drug || {};
         if (!clean(d.name, 120)) throw new HttpError(400, "Enter the medicine");
-        a.drugs = (a.drugs || []).concat([{ id: rid(), name: clean(d.name, 120), dose: clean(d.dose, 40), route: clean(d.route, 20) || "Oral", freq: clean(d.freq, 30) || "BD",
+        const hits = allergyHits(clean(d.name, 120), await patientAllergy(env, a.patient?.id)).filter((h) => h.level === "direct"), reason = txt(body.override, 500);
+        if (hits.length && reason.length < 3) throw allergyStop(hits);
+        a.drugs = (a.drugs || []).concat([{ id: rid(), ...(reason ? { override: { reason, warnings: hits.map((h) => h.msg).concat((Array.isArray(body.warnings) ? body.warnings : []).slice(0, 20).map((x) => txt(x, 300))) } } : {}), name: clean(d.name, 120), dose: clean(d.dose, 40), route: clean(d.route, 20) || "Oral", freq: clean(d.freq, 30) || "BD",
           times: clean(d.times, 60), notes: clean(d.notes, 200), start: at, by, active: true }]).slice(-200);
       } else if (kind === "drugStop") {
         if (me.role === "staff") throw new HttpError(403, "Only doctors stop medicines");
@@ -2590,12 +2739,15 @@ async function handle(request, env) {
       } else if (kind === "dose") {
         const d = (a.drugs || []).find((x) => x.id === body.drugId);
         if (!d) throw new HttpError(404, "Medicine not found");
-        a.mar = (a.mar || []).concat([{ id: rid(), drugId: d.id, drug: d.name + " " + d.dose, status: body.status === "held" ? "held" : body.status === "refused" ? "refused" : "given", note: txt(body.note, 200), at, by }]).slice(-2000);
+        if (!d.active) throw new HttpError(409, "This medicine was stopped" + (d.stoppedBy ? " by " + d.stoppedBy : "") + ". If a dose was given before it was stopped, write a nursing note.");
+        a.mar = await capped(env, a, "mar", (a.mar || []).concat([{ id: rid(), drugId: d.id, drug: d.name + " " + d.dose, status: body.status === "held" ? "held" : body.status === "refused" ? "refused" : "given", note: txt(body.note, 200), at, by }]), 2000, me);
       } else if (kind === "discharge") {
         if (me.role === "staff") throw new HttpError(403, "Only doctors write the discharge summary");
         const f = {};
         for (const [k, x] of Object.entries(body.fields || {}).slice(0, 20)) f[clean(k, 40)] = txt(x, 6000);
-        a.dischargeSummary = { fields: f, at, by, final: !!body.final };
+        const prev = a.dischargeSummary, was = prev?.versions || 0, changed = prev?.final && JSON.stringify(prev.fields) !== JSON.stringify(f);
+        if (changed) await keepOld(env, a, "discharge", me, ["dischargeSummary"]);
+        a.dischargeSummary = { fields: f, at, by, final: !!body.final, ...(was || changed ? { versions: was + (changed ? 1 : 0) } : {}) };
       } else throw new HttpError(400, "Unknown entry");
       await putDoc(env, "admissions", id, a);
       return json({ ok: true });
@@ -2670,9 +2822,8 @@ async function handle(request, env) {
         if (!adm || adm.status !== "admitted") throw new HttpError(400, "Admit the patient first; OT charges go on the inpatient bill");
         const lines = (Array.isArray(body.charges) ? body.charges : []).slice(0, 20).map((c) => ({ desc: clean(c.desc, 160), qty: Math.max(0, Number(c.qty) || 1), rate: Math.max(0, money(c.rate)) })).filter((c) => c.desc && c.rate > 0);
         if (!lines.length) throw new HttpError(400, "Add at least one charge");
-        adm.charges = (adm.charges || []).concat(lines.map((c) => ({ id: randomFrom("abcdefghijkmnpqrstuvwxyz23456789", 8), desc: `${c.desc} (${r.fields.procedure || "surgery"})`, qty: c.qty, rate: c.rate, amount: money(c.qty * c.rate), date: clinicNow(env).date, by })));
-        delete adm.id;
-        await putDoc(env, "admissions", admId, adm);
+        const added = lines.map((c) => ({ id: randomFrom("abcdefghijkmnpqrstuvwxyz23456789", 8), desc: `${c.desc} (${r.fields.procedure || "surgery"})`, qty: c.qty, rate: c.rate, amount: money(c.qty * c.rate), date: clinicNow(env).date, by }));
+        await mutateDoc(env, "admissions", admId, (x) => { x.charges = (x.charges || []).concat(added); });
         ot.charged = { at, by, total: money(lines.reduce((x, c) => x + c.qty * c.rate, 0)) };
       }
       ot.log = (ot.log || []).concat([{ at, by, what: Object.keys(body).filter((k) => !["session", "id"].includes(k)).join(", ") }]).slice(-100);
@@ -2802,7 +2953,7 @@ async function handle(request, env) {
       const requests = await listDocs(env, "requests", "json_extract(data, '$.visitId') = ?", [id]);
       const adm = pid ? await activeAdmission(env, pid) : null;
       return json({ visit: Object.assign({ id }, v), patient: p ? publicPatient(pid, p) : null, flags: { allergy: p?.allergy || "", remarks: p?.remarks || "", photo: "" },
-        orders: orders.sort((a, b) => a.orderedAt - b.orderedAt), history, letters: letters.sort((a, b) => b.created - a.created).slice(0, 30),
+        orders: orders.sort((a, b) => a.orderedAt - b.orderedAt), history, letters: letters.sort((a, b) => b.created - a.created).slice(0, 30), allergyAll: allergyNotes(await patientAllergy(env, pid, p), v.caseSheet?.past?.allergies),
         requests: requests.sort((a, b) => b.created - a.created), admission: adm ? { id: adm.id, no: adm.no, ward: adm.ward, bed: adm.bed } : null });
     }
 
@@ -2816,7 +2967,7 @@ async function handle(request, env) {
       const h = Number(vit.height), w = Number(vit.weight);
       if (!vit.bmi && h > 0 && w > 0) vit.bmi = (w / ((h / 100) ** 2)).toFixed(1);
       const entry = { at: Date.now(), by: me.user.name || me.role, vitals: vit, note: clean(body.note, 300) };
-      v.vitalsLog = (v.vitalsLog || []).concat([entry]).slice(-100);
+      v.vitalsLog = await capped(env, v, "vitalsLog", (v.vitalsLog || []).concat([entry]), 100, me);
       v.triage = { vitals: Object.assign({}, v.triage?.vitals || {}, Object.fromEntries(Object.entries(vit).filter(([, x]) => x))), note: v.triage?.note || "", at: Date.now() };
       await putDoc(env, "visits", id, v);
       return json({ ok: true, vitalsLog: v.vitalsLog });
@@ -2830,7 +2981,7 @@ async function handle(request, env) {
       const fields = {};
       for (const [k, x] of Object.entries(body.fields || {}).slice(0, 60)) fields[clean(k, 60)] = Array.isArray(x) ? x.slice(0, 40).map((y) => clean(y, 80)) : clean(x, 4000);
       const note = { id: randomFrom("abcdefghijkmnpqrstuvwxyz23456789", 8), template: clean(body.template, 60), fields, icd: clean(body.icd, 120), at: Date.now(), by: me.user.name || me.role, role: me.role };
-      v.notes = (v.notes || []).concat([note]).slice(-50);
+      v.notes = await capped(env, v, "notes", (v.notes || []).concat([note]), 50, me);
       if (note.icd) v.icd = (v.icd || []).concat([{ text: note.icd, at: note.at, by: note.by }]).slice(-20);
       await putDoc(env, "visits", id, v);
       return json({ note });
@@ -3227,11 +3378,11 @@ async function handle(request, env) {
       await putDoc(env, "bills", id, b);
       for (const oid of Array.isArray(x.orderIds) ? x.orderIds.slice(0, 50) : []) {
         const o = await getDoc(env, "orders", String(oid));
-        if (o && !o.billId) { o.billId = id; await putDoc(env, "orders", String(oid), o); }
+        if (o && !o.billId) await mutateDoc(env, "orders", String(oid), (x) => { x.billId = x.billId || id; });
       }
       if (dept === "pharmacy" && b.visitId) {
         const v = await getDoc(env, "visits", b.visitId);
-        if (v) { v.pharmacyBillId = id; if (body.dispense) { v.status = "dispensed"; v.dispensedAt = Date.now(); } await putDoc(env, "visits", b.visitId, v); }
+        if (v) await mutateDoc(env, "visits", b.visitId, (x) => { x.pharmacyBillId = id; if (body.dispense && x.status === "sent") { x.status = "dispensed"; x.dispensedAt = Date.now(); } });
       }
       return json({ bill: Object.assign({ id }, b) });
     }
@@ -3431,9 +3582,7 @@ async function handle(request, env) {
       const billId = crypto.randomUUID();
       await putDoc(env, "bills", billId, b);
       for (const l of acc.lines) if (l.billId) { const db2 = await getDoc(env, "bills", l.billId); if (db2) { db2.status = "on-ip-bill"; db2.ipBillId = billId; await putDoc(env, "bills", l.billId, db2); } }
-      a.status = "discharged"; a.finalBillId = billId; a.dischargedBy = by;
-      delete a.id;
-      await putDoc(env, "admissions", id, a);
+      await mutateDoc(env, "admissions", id, (x) => { x.status = "discharged"; x.dischargedAt = a.dischargedAt; x.finalBillId = billId; x.dischargedBy = by; });
       return json({ bill: Object.assign({ id: billId }, b) });
     }
 
@@ -3683,12 +3832,22 @@ async function handle(request, env) {
   return json({ error: "Not found" }, 404);
 }
 
+/** Requests that change one record run in strict mode and are repeated on the newest version if two people saved at once. */
+async function handleSafely(request, env) {
+  if (request.method !== "POST" || !ONE_RECORD.has(new URL(request.url).pathname.replace(/\/+$/, ""))) return handle(request, env);
+  const raw = await request.text(), strict = Object.create(env, { strict: { value: true } });
+  for (let n = 0; ; n++) {
+    try { return await handle(new Request(request.url, { method: "POST", headers: request.headers, body: raw }), strict); }
+    catch (e) { if (!(e instanceof ConflictError) || n >= 7) throw e; await pause(n); }
+  }
+}
+
 const SEC_HEADERS = { "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Strict-Transport-Security": "max-age=31536000" };
 
 export default {
   async fetch(request, env) {
     try {
-      const res = await handle(request, env);
+      const res = await handleSafely(request, env);
       if ((res.headers.get("content-type") || "").startsWith("text/html")) for (const [k, v] of Object.entries(SEC_HEADERS)) res.headers.set(k, v);
       return res;
     }
@@ -4272,7 +4431,7 @@ function drawChart(){
  '<dl><dt>Registration</dt><dd>'+tm(p.created)+'</dd><dt>Encounter</dt><dd>'+tm(v.createdAt)+' · Token '+esc(v.token)+'</dd><dt>Primary consultant</dt><dd>'+esc(v.doctor?.name||ME.name||"")+'</dd><dt>Patient type</dt><dd>'+(C.admission?"Inpatient · "+esc(C.admission.no+" "+C.admission.ward+" "+C.admission.bed):"Outpatient")+'</dd><dt>Visit type</dt><dd>'+(C.history.length>1?"Review":"New")+'</dd><dt>Mobile</dt><dd>'+esc(p.phone||v.patient?.phone||"")+'</dd></dl>'+
  '<h4>Vitals <button data-go="monitor" title="Add vitals">+</button></h4><div class="vit">'+[["temp","Body temp","°F"],["pulse","Pulse","/min"],["bp","Blood pressure",""],["rr","Resp. rate","/min"],["spo2","SpO₂","%"],["height","Height","cm"],["weight","Weight","kg"],["bmi","BMI",""]].map(([k,l,u])=>'<span>'+l+'</span><b class="'+(hi(k,vit[k])?"hi":"")+'">'+(vit[k]?esc(vit[k])+(u?" "+u:""):"–")+'</b>').join("")+'</div>'+
  '<h4>ABHA <button id="abh" title="Add ABHA">+</button></h4><p style="font-family:ui-monospace,monospace;font-size:12px">'+esc([p.abha,p.abhaAddress].filter(Boolean).join(" · ")||"–")+'</p>'+
- '<h4>Allergy <button data-flag="allergy" title="Edit allergy">+</button></h4><p style="color:'+(C.flags.allergy?"var(--red)":"inherit")+'">'+esc(C.flags.allergy||"–")+'</p>'+
+ '<h4>Allergy <button data-flag="allergy" title="Edit allergy">+</button></h4><p style="color:'+(C.flags.allergy?"var(--red)":"inherit")+'">'+esc(C.flags.allergy||"–")+'</p>'+(C.allergyAll&&C.allergyAll!==C.flags.allergy?'<p style="color:var(--red);font-size:12px">All notes, with check-in: '+esc(C.allergyAll)+'</p>':"")+
  '<h4>Remarks <button data-flag="remarks" title="Edit remarks">+</button></h4><p>'+esc(C.flags.remarks||"–")+'</p><div style="padding:8px 10px"><button class="btn" onclick="location.hash=\\'\\'">‹ All patients</button></div></aside>';
  const tabs=[["asmt","Assessment"],["cc","Complaints","asmt"],["ai","AI support","asmt"],["voice","Voice note","asmt"],["body","Body diagram","asmt"],["home","Home"],["tl","Timeline","hist"],["hist","Visit History"],["monitor","Monitoring","mon"],["res","Results"],["ord","Orders"],["med","Medicines"],["req","Requests"],["refer","Referral","req"]];
  $("#app").innerHTML='<div class="chart">'+side+'<section><div class="tabs">'+tabs.map(([k,l,i])=>'<button data-t="'+k+'" class="'+(TAB===k?"on":"")+'">'+ic(i||k)+l+'</button>').join("")+'</div><div id="pane"></div></section></div>';
@@ -4282,9 +4441,20 @@ function drawChart(){
   modal('<div class="rep"><h2>ABHA</h2><p class="m">Ayushman Bharat Health Account of the patient (from the ABHA card or the ABHA app).</p><label class="f">ABHA number (14 digits)<input id="abn" value="'+esc(p.abha||"")+'" placeholder="91-1234-5678-9012" inputmode="numeric"></label><label class="f">ABHA address<input id="aba" value="'+esc(p.abhaAddress||"")+'" placeholder="name@abdm"></label><button class="btn p" id="abs">Save</button><p class="m" style="margin-top:10px">No ABHA? The patient can create one free at abha.abdm.gov.in or in the ABHA app with Aadhaar and mobile OTP.</p></div>');
   $("#abs").onclick=async()=>{try{const r=await api("/api/patients/update",{id:pid,patient:{abha:$("#abn").value,abhaAddress:$("#aba").value}});Object.assign(C.patient||{},{abha:r.patient.abha,abhaAddress:r.patient.abhaAddress});$$(".modal").forEach(m=>m.remove());toast("ABHA saved");drawChart()}catch(e){toast(e.message)}}});
  $$("[data-flag]").forEach(b=>b.onclick=async()=>{const k=b.dataset.flag;const pid=p.id||v.patient?.id;if(!pid)return toast("This patient has no Patient ID yet");
-  const x=prompt2(k==="allergy"?"Allergies (drugs, food)":"Remarks",C.flags[k],async(val)=>{await api("/api/hmis/flags",{patientId:pid,[k]:val});C.flags[k]=val;drawChart();toast("Saved")})});
+  const x=prompt2(k==="allergy"?"Allergies (drugs, food)":"Remarks",C.flags[k],async(val)=>{await api("/api/hmis/flags",{patientId:pid,[k]:val});C.flags[k]=val;if(k==="allergy"){try{const f=await api("/api/hmis/chart",{visitId:C.visit.id});C.allergyAll=f.allergyAll}catch{C.allergyAll=[C.allergyAll,val].filter(Boolean).join("; ")}}drawChart();toast("Saved")})});
  ({asmt:paneAssessment,cc:paneComplaints,ai:paneAI,voice:paneVoice,body:paneBody,home:paneHome,tl:paneTimeline,hist:paneHistory,monitor:paneMonitor,res:paneResults,ord:paneOrders,med:paneMeds,req:paneRequests,refer:paneReferral}[TAB])();
 }
+/** Asks the doctor why a serious warning is being passed; the reason is kept with the record. Resolves to the text, or null. */
+function askReason(list){return new Promise(res=>{const m=document.createElement("div");m.className="modal";m.innerHTML='<div role="alertdialog" aria-modal="true"><h3 style="margin-top:0;color:var(--red)">Serious warning</h3><ul style="padding-left:18px">'+list.map(x=>'<li style="margin:4px 0"><b>'+esc(x)+'</b></li>').join("")+'</ul><label class="f">Reason for continuing (kept in the record)<textarea id="arv" rows="2"></textarea></label><div class="acts" style="margin-top:10px"><button class="btn p" id="arc">Go back and change</button><button class="btn d" id="aro">Continue with this reason</button></div></div>';
+ document.body.appendChild(m);$("#arc",m).focus();$("#arc",m).onclick=()=>{m.remove();res(null)};$("#aro",m).onclick=()=>{const t=$("#arv",m).value.trim();if(t.length<3)return toast("Write the reason first");m.remove();res(t)}})}
+/** Earlier versions of a prescription, report or discharge summary. */
+async function showVersions(kind,id){let L;try{L=(await api("/api/history/get",{kind,id})).versions}catch(e){return toast(e.message)}
+ const body=x=>{const d=x.data||{};if(kind==="rx")return '<p>'+esc(d.rx?.dx||"")+'</p>'+rxTable(d.rx?.items||[]);if(kind==="order")return '<div style="white-space:pre-wrap">'+esc([d.result,d.impression&&"Impression: "+d.impression].filter(Boolean).join("\\n"))+'</div>';return Object.entries(d.dischargeSummary?.fields||{}).filter(([,t])=>t).map(([k,t])=>'<h5>'+esc(k)+'</h5><div style="white-space:pre-wrap">'+esc(t)+'</div>').join("")};
+ modal('<h3 style="margin-top:0">Earlier versions</h3>'+(L.length?L.map(x=>'<div class="note" style="margin-bottom:10px"><h5>Replaced '+tm(x.at)+' by '+esc(x.by)+'</h5>'+body(x)+'</div>').join(""):'<div class="empty">No earlier versions.</div>'))}
+const verBtn=(kind,id,n)=>n?'<button class="btn" type="button" onclick="showVersions(\\''+kind+'\\',\\''+esc(id)+'\\')">Earlier versions ('+n+')</button>':"";
+let PASS=null; // reason already given on this screen: {override, warnings}
+/** Runs a save. If the server stops it for an allergy, asks for a reason and tries once more. */
+async function withReason(run){const p=PASS;PASS=null;try{return await run(p||{})}catch(e){if(!/^Allergy conflict/.test(e.message))throw e;const why=await askReason([e.message.replace(/^Allergy conflict: /,"").replace(/ Change the medicine, or give.*$/,"")]);if(!why)throw new Error("Not saved. Change the medicine.");return run({override:why,warnings:(p&&p.warnings)||[]})}}
 function prompt2(title,val,onOk){const m=document.createElement("div");m.className="modal";m.innerHTML='<div><h3 style="margin-top:0">'+esc(title)+'</h3><textarea id="pv" rows="4" style="width:100%;border:1px solid var(--line);border-radius:6px;padding:8px">'+esc(val||"")+'</textarea><div class="acts" style="margin-top:10px"><button class="btn" id="pc">Cancel</button><button class="btn p" id="po">Save</button></div></div>';
  document.body.appendChild(m);$("#pc",m).onclick=()=>m.remove();$("#po",m).onclick=async()=>{try{await onOk($("#pv",m).value);m.remove()}catch(e){toast(e.message)}}}
 const panel=(title,head,rows,empty="No data available",extra="")=>'<div class="panel"><h3>'+title+extra+'</h3><table><thead><tr>'+head.map(h=>'<th>'+h+'</th>').join("")+'</tr></thead><tbody>'+(rows.length?rows.join(""):'<tr><td colspan="'+head.length+'" class="empty">'+empty+'</td></tr>')+'</tbody></table></div>';
@@ -4437,7 +4607,7 @@ function paneResults(){
  $("#pane").innerHTML='<div class="grid2" style="grid-template-columns:minmax(0,.8fr) minmax(0,1.6fr)">'+panel("Investigations",["Test","Status"],C.orders.map((o,i)=>'<tr class="r" data-o="'+i+'"><td><b>'+esc(o.test)+'</b><br><small>'+esc(o.modality||"Lab")+' · '+dt(o.date)+'</small></td><td>'+(o.status==="reported"?'<span class="pill grn">Reported</span>':'<span class="pill amb">'+esc(o.status)+'</span>')+'</td></tr>'),"No tests ordered for this visit")+'<div id="rv" class="panel"><h3>Result view</h3><div class="empty">'+(done.length?"Choose a report on the left.":pend.length?pend.length+" test(s) waiting for results.":"Order tests from the Orders tab.")+'</div></div></div>';
  $$("[data-o]").forEach(tr=>tr.onclick=()=>{const o=C.orders[+tr.dataset.o],p=C.patient||C.visit.patient||{};
   $("#rv").innerHTML='<h3>Result view <small>'+esc(o.status==="reported"?"Final report":"Pending")+'</small></h3><div class="pb rep" id="rep"><h2>'+esc(o.test)+'</h2><div class="m" style="color:var(--muted)">'+esc(p.name)+' · '+esc(p.id||"")+' · '+esc([p.age?p.age+"Y":"",p.sex].filter(Boolean).join(" / "))+' · ordered '+tm(o.orderedAt)+(o.reportedAt?" · reported "+tm(o.reportedAt):"")+'</div>'+
-  (o.status==="reported"?'<div style="white-space:pre-wrap;border:1px solid var(--line);border-radius:6px;padding:10px">'+esc(o.result||"")+'</div>'+(o.impression?'<p><b>Impression:</b> '+esc(o.impression)+'</p>':""):'<p>Status: '+esc(o.status)+'</p>')+'<div class="acts"><button class="btn" id="rp">Print report</button></div></div>';
+  (o.status==="reported"?(o.critical&&o.critical.length?'<p style="color:var(--red)"><b>CRITICAL: '+esc(o.critical.join(", "))+'</b></p>':"")+(o.versions?'<p><b>Corrected report.</b> The earlier result is kept.</p>':"")+'<div style="white-space:pre-wrap;border:1px solid var(--line);border-radius:6px;padding:10px">'+esc(o.result||"")+'</div>'+(o.impression?'<p><b>Impression:</b> '+esc(o.impression)+'</p>':""):'<p>Status: '+esc(o.status)+'</p>')+'<div class="acts">'+verBtn("order",o.id,o.versions)+'<button class="btn" id="rp">Print report</button></div></div>';
   $("#rp").onclick=()=>modal($("#rep").innerHTML.replace(/<div class="acts">[\\s\\S]*$/,""))});
 }
 
@@ -4535,13 +4705,13 @@ async function paneMeds(){
  $("#pane").innerHTML='<div class="panel"><h3>Prescription <small>'+(v.status==="sent"||v.status==="dispensed"?"Sent to pharmacy":"Draft")+'</small></h3><div class="pb"><label class="f">Diagnosis<input id="dx" value="'+esc(rx.dx||"")+'"></label><div style="overflow:auto"><table class="rx" style="min-width:980px"><thead><tr><th>Form</th><th>Generic</th><th>Strength</th><th>Dose</th><th>Frequency</th><th>Food</th><th>Duration</th><th>Instructions</th><th>Stock</th><th></th></tr></thead><tbody id="rb">'+rx.items.map(row).join("")+'</tbody></table></div>'+
  '<datalist id="stk">'+STOCK.map(s=>'<option value="'+esc(s.generic)+'">'+esc([s.strength,s.form,(s.stock||0)+" in stock"].filter(Boolean).join(" · "))+'</option>').join("")+'</datalist><div><button class="btn" id="add">+ Add medicine</button></div>'+
  '<label class="f">Advice (one per line)<textarea id="adv" rows="3">'+esc((rx.advice||[]).join("\\n"))+'</textarea></label><div class="fr"><label class="f">Review date<input type="date" id="rvd" value="'+esc(rx.review||"")+'"></label><label class="f">Review note<input id="rvn" value="'+esc(rx.reviewNote||"")+'"></label></div>'+
- '<div class="acts"><button class="btn" id="pr">Print</button><button class="btn" id="dr">Save draft</button><button class="btn p" id="snd">Finish & send to pharmacy</button></div></div></div>';
+ '<div class="acts">'+verBtn("rx",v.id,v.rxVersions)+'<button class="btn" id="pr">Print</button><button class="btn" id="dr">Save draft</button><button class="btn p" id="snd">Finish & send to pharmacy</button></div></div></div>';
  const read=()=>{rx.items=$$("#rb tr").map(tr=>{const o={};$$("[data-k]",tr).forEach(x=>o[x.dataset.k]=x.value.trim());return o}).filter(i=>i.generic);rx.dx=$("#dx").value.trim();rx.advice=$("#adv").value.split("\\n").map(x=>x.trim()).filter(Boolean);rx.review=$("#rvd").value;rx.reviewNote=$("#rvn").value.trim();return rx};
- const redraw=()=>{$("#rb").innerHTML=rx.items.map(row).join("");$$("[data-del]").forEach(b=>b.onclick=()=>{read();rx.items.splice(+b.dataset.del,1);redraw()});$$('#rb input[data-k=generic]').forEach(x=>x.onchange=()=>{read();setTimeout(redraw)})};
+ const redraw=()=>{$("#rb").innerHTML=rx.items.map(row).join("");$$("[data-del]").forEach(b=>b.onclick=()=>{read();rx.items.splice(+b.dataset.del,1);redraw()});$$('#rb input[data-k=generic]').forEach(x=>x.onchange=()=>setTimeout(()=>{const f=document.activeElement,k=f&&f.dataset&&f.dataset.k,n=f&&f.closest&&f.closest("#rb tr")?.dataset.n;read();redraw();if(k&&n!=null){const y=$('#rb tr[data-n="'+n+'"] [data-k="'+k+'"]');if(y){y.focus();try{y.select()}catch{}}}}))};
  redraw();
  $("#add").onclick=()=>{read();rx.items.push({form:"Tab",dose:"1 tab",frequency:"1-0-1",timing:"After food",duration:"5 days"});redraw();$$('#rb input[data-k=generic]').slice(-1)[0].focus()};
  const save=async(send)=>{read();if(send&&!rx.items.length)return toast("Add at least one medicine");
-  try{await api("/api/doctor/visit/save",{id:v.id,patch:Object.assign({rx},send?{status:"sent"}:{})});toast(send?"Prescription saved and sent to the pharmacy":"Draft saved");chart(v.id,true)}catch(e){toast(e.message)}};
+  try{await withReason((o)=>api("/api/doctor/visit/save",Object.assign({id:v.id,patch:Object.assign({rx},send?{status:"sent"}:{})},o)));toast(send?"Prescription saved and sent to the pharmacy":"Draft saved");chart(v.id,true)}catch(e){toast(e.message)}};
  $("#dr").onclick=()=>save(false);$("#snd").onclick=()=>save(true);
  $("#pr").onclick=()=>{read();const p=C.patient||v.patient||{};modal('<div class="rep"><h2>℞ Prescription</h2><p><b>'+esc(p.name)+'</b> · '+esc(p.id||"")+' · '+esc([p.age?p.age+"Y":"",p.sex].filter(Boolean).join(" / "))+' · '+new Date().toLocaleDateString("en-GB")+'</p>'+(rx.dx?'<p><b>Diagnosis:</b> '+esc(rx.dx)+'</p>':"")+rxTable(rx.items)+(rx.advice.length?'<p><b>Advice</b></p><ul>'+rx.advice.map(a=>'<li>'+esc(a)+'</li>').join("")+'</ul>':"")+(rx.review?'<p><b>Review:</b> '+dt(rx.review)+' '+esc(rx.reviewNote)+'</p>':"")+'<p style="text-align:right;margin-top:30px">'+esc(ME.name||"")+'</p></div>')};
 }
@@ -4618,7 +4788,7 @@ function drawIp(){
  const side='<aside class="side"><div class="ban" style="background:#9fd8cf">'+esc(p.name)+'</div><div class="id"><div class="av">'+esc((p.name||"?").trim()[0])+'</div><div><b>'+esc(p.id||"")+'</b><br><small>'+esc([p.age?p.age+"Y":"",p.sex].filter(Boolean).join(" / "))+'</small><br><span class="pill '+(a.status==="admitted"?"":"grn")+'">'+(a.status==="admitted"?"IP · day "+day:"Discharged")+'</span></div></div>'+
  '<dl><dt>IP number</dt><dd>'+esc(a.no)+'</dd><dt>Ward / bed</dt><dd>'+esc(a.ward)+' · '+esc(a.bed||"–")+'</dd><dt>Admitted</dt><dd>'+tm(a.admittedAt)+'</dd>'+(a.dischargedAt?'<dt>Discharged</dt><dd>'+tm(a.dischargedAt)+'</dd>':"")+'<dt>Consultant</dt><dd>'+esc(a.doctor||"")+'</dd><dt>Reason</dt><dd>'+esc(a.reason||"")+'</dd></dl>'+
  '<h4>Latest vitals <button data-it="nurse" title="Add vitals">+</button></h4><div class="vit">'+[["temp","Temp","°F"],["pulse","Pulse",""],["bp","BP",""],["rr","RR",""],["spo2","SpO₂","%"],["rbs","RBS",""],["pain","Pain",""]].map(([k,l,u])=>'<span>'+l+'</span><b class="'+(hi(k,vit[k])?"hi":"")+'">'+(vit[k]?esc(vit[k])+(u?" "+u:""):"–")+'</b>').join("")+'</div>'+
- '<h4>Allergy</h4><p style="color:'+(IPD.flags.allergy?"var(--red)":"inherit")+'">'+esc(IPD.flags.allergy||"–")+'</p><div style="padding:8px 10px"><button class="btn" onclick="location.hash=\\'\\'">‹ All patients</button></div></aside>';
+ '<h4>Allergy</h4><p style="color:'+(IPD.allergyAll||IPD.flags.allergy?"var(--red)":"inherit")+'">'+esc(IPD.allergyAll||IPD.flags.allergy||"–")+'</p><div style="padding:8px 10px"><button class="btn" onclick="location.hash=\\'\\'">‹ All patients</button></div></aside>';
  const tabs=[["over","Overview","home"],["round","Ward rounds","asmt"],["nurse","Nursing","mon"],["meds","Medicines","med"],["ord","Orders & results","res"],["sx","Surgery","req"],["bill","Billing","ord"],["dis","Discharge","hist"],["refer","Referral","req"]];
  $("#app").innerHTML='<div class="chart">'+side+'<section><div class="tabs">'+tabs.map(([k,l,i])=>'<button data-t="'+k+'" class="'+(ITAB===k?"on":"")+'">'+ic(i)+l+'</button>').join("")+'</div><div id="pane"></div></section></div>';
  $$(".tabs button").forEach(b=>b.onclick=()=>{ITAB=b.dataset.t;drawIp()});$$("[data-it]").forEach(b=>b.onclick=()=>{ITAB=b.dataset.it;drawIp()});
@@ -4671,16 +4841,26 @@ function ipNursing(){
  $("#ns").onclick=()=>{const f=readForm($("#nf"));if(!f.Note)return toast("Write the note");ipRec("note",{type:"nursing",fields:f})};
 }
 let IPSTOCK=null;
+/** Patient details for the inpatient drug check. */
+function ipCtx(){const p=IPD.patient||{},a=IPD.admission,txt=JSON.stringify([a.reason,a.dischargeSummary?.fields?.["Final diagnosis"],p.notes]).toLowerCase();let cr=null,k=null,egfr=null;
+ const num=re=>{for(const o of (IPD.orders||[]).slice().reverse())if(o.status==="reported"){const m=String(o.result||"").match(re);if(m)return parseFloat(m[1])}return null};
+ cr=num(/creatinine[^\\d\\n]{0,25}([\\d.]+)/i);k=num(/potassium[^\\d\\n]{0,25}([\\d.]+)/i);if(cr&&cr>25)cr=cr/88.4;egfr=cr?egfrCalc(cr,p.age,p.sex):null;
+ return {age:p.age,sex:p.sex,allergy:IPD.allergyAll??IPD.flags.allergy??"",weight:"",cr,k,egfr,liver:/cirrho|hepatic failure|liver failure|chronic liver|hepatitis/.test(txt),pregnant:/^f/i.test(p.sex||"")&&/pregnan|antenatal|gravida|lscs|labour/.test(txt)}}
+const ipItems=()=>(IPD.admission.drugs||[]).filter(d=>d.active).map(d=>({generic:d.name,dose:d.dose,frequency:d.freq}));
+async function ipOrder(d){const ctx=ipCtx(),cur=ipItems(),old=new Set(drugCheck(cur,ctx).map(x=>x.msg)),m=drugCheck(cur.concat([{generic:d.name,dose:d.dose,frequency:d.freq}]),ctx).filter(x=>x.sev==="Major"&&!old.has(x.msg));
+ if(m.length){const why=await askReason(m.map(x=>x.msg));if(!why)return;PASS={override:why,warnings:m.map(x=>x.msg)}}
+ try{await withReason(o=>api("/api/hmis/ip/record",Object.assign({admissionId:IPD.admission.id,kind:"drug",drug:d},o)));toast("Saved");ipChart(IPD.admission.id,true)}catch(e){toast(e.message)}}
+function ipSafety(){const ctx=ipCtx(),L=drugCheck(ipItems(),ctx).filter(x=>x.sev!=="Info");return '<div style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:12px;background:var(--card)"><b>Drug safety</b> <span style="font-size:12px;color:var(--muted)">'+esc(["Medicines now on the chart",ctx.allergy?"Allergy: "+ctx.allergy:"No allergy recorded: ask the patient",ctx.egfr!=null?"eGFR "+ctx.egfr:""].filter(Boolean).join(" · "))+'</span>'+(L.length?'<ul style="margin:6px 0 0;padding-left:18px">'+L.map(x=>'<li><b style="color:'+(x.sev==="Major"?"var(--red)":"inherit")+'">'+esc(x.sev+" · "+x.kind)+'</b> '+esc(x.msg)+'</li>').join("")+'</ul>':'<p style="margin:6px 0 0">No problems found by the built-in checks.</p>')+'</div>'}
 async function ipMeds(){
  const a=IPD.admission,drugs=a.drugs||[],mar=a.mar||[],td=today();
  if(isDoc()&&!IPSTOCK){try{IPSTOCK=(await api("/api/pharmacy/stock")).stock}catch{IPSTOCK=[]}}
  const given=(d)=>mar.filter(m=>m.drugId===d.id&&new Date(m.at-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10)===td);
  $("#pane").innerHTML=(isDoc()&&a.status==="admitted"?'<div class="panel" style="margin-bottom:12px"><h3>Order a medicine</h3><div class="pb" id="df"><div class="fr">'+fld("name","Medicine",{list:"ipstk",ph:"e.g. Inj Ceftriaxone"})+fld("dose","Dose",{ph:"1 g"})+fld("route","Route",{opts:["IV","IM","Oral","SC","Nebulisation","Topical","PR","SL","Infusion"]})+fld("freq","Frequency",{opts:["OD","BD","TDS","QID","Q6H","Q8H","HS","SOS","STAT","Continuous"]})+fld("times","Times",{ph:"8 am, 8 pm"})+fld("notes","Notes",{ph:"Infuse over 30 min"})+
  '</div><datalist id="ipstk">'+(IPSTOCK||[]).map(s=>'<option value="'+esc((s.form?s.form+" ":"")+s.generic+(s.strength?" "+s.strength:""))+'">').join("")+'</datalist><div class="acts"><button class="btn p" id="da">Add to chart</button></div></div></div>':"")+
- '<div class="panel"><h3>Medication chart <small>Today\\'s doses · tap Given or Held after each dose</small></h3><table><thead><tr><th>Medicine</th><th>Route</th><th>Frequency</th><th>Times</th><th>Given today</th><th></th></tr></thead><tbody>'+
- (drugs.length?drugs.slice().reverse().map(d=>{const g=given(d);return '<tr style="'+(d.active?"":"opacity:.55")+'"><td><b>'+esc(d.name)+'</b> '+esc(d.dose)+(d.notes?'<br><small>'+esc(d.notes)+'</small>':"")+(d.active?"":'<br><small>Stopped '+tm(d.stoppedAt)+'</small>')+'</td><td>'+esc(d.route)+'</td><td>'+esc(d.freq)+'</td><td>'+esc(d.times||"")+'</td><td>'+(g.map(m=>'<span class="pill '+(m.status==="given"?"grn":"red")+'" title="'+esc(m.by)+'">'+new Date(m.at).toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit"})+(m.status==="given"?"":" "+m.status)+'</span>').join(" ")||"–")+'</td><td style="white-space:nowrap">'+
+ ''+ipSafety()+'<div class="panel"><h3>Medication chart <small>Today\\'s doses · tap Given or Held after each dose</small></h3><table><thead><tr><th>Medicine</th><th>Route</th><th>Frequency</th><th>Times</th><th>Given today</th><th></th></tr></thead><tbody>'+
+ (drugs.length?drugs.slice().reverse().map(d=>{const g=given(d);return '<tr style="'+(d.active?"":"opacity:.55")+'"><td><b>'+esc(d.name)+'</b> '+esc(d.dose)+(d.notes?'<br><small>'+esc(d.notes)+'</small>':"")+(d.override?'<br><small style="color:var(--red)">Warning passed: '+esc(d.override.reason)+'</small>':"")+(d.active?"":'<br><small>Stopped '+tm(d.stoppedAt)+'</small>')+'</td><td>'+esc(d.route)+'</td><td>'+esc(d.freq)+'</td><td>'+esc(d.times||"")+'</td><td>'+(g.map(m=>'<span class="pill '+(m.status==="given"?"grn":"red")+'" title="'+esc(m.by)+'">'+new Date(m.at).toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit"})+(m.status==="given"?"":" "+m.status)+'</span>').join(" ")||"–")+'</td><td style="white-space:nowrap">'+
   (d.active&&a.status==="admitted"?'<button class="btn p" data-g="'+d.id+'">Given</button> <button class="btn" data-h="'+d.id+'">Held</button>'+(isDoc()?' <button class="btn d" data-s="'+d.id+'">Stop</button>':""):"")+'</td></tr>'}).join(""):'<tr><td colspan="6" class="empty">No medicines on the chart.</td></tr>')+'</tbody></table></div>';
- $("#da")&&($("#da").onclick=()=>{const d=readForm($("#df"));if(!d.name)return toast("Enter the medicine");ipRec("drug",{drug:d})});
+ $("#da")&&($("#da").onclick=()=>{const d=readForm($("#df"));if(!d.name)return toast("Enter the medicine");ipOrder(d)});
  $$("[data-g]").forEach(b=>b.onclick=()=>ipRec("dose",{drugId:b.dataset.g,status:"given"}));
  $$("[data-h]").forEach(b=>b.onclick=()=>prompt2("Why was the dose held?","",(n)=>ipRec("dose",{drugId:b.dataset.h,status:"held",note:n})));
  $$("[data-s]").forEach(b=>b.onclick=()=>prompt2("Stop this medicine? Add a reason (optional)","",()=>ipRec("drugStop",{drugId:b.dataset.s})));
@@ -4726,7 +4906,7 @@ function ipDischarge(){
  const a=IPD.admission,ds=a.dischargeSummary?.fields||{};
  $("#pane").innerHTML='<div class="panel"><h3>Discharge summary '+(a.dischargeSummary?'<small>Saved '+tm(a.dischargeSummary.at)+' by '+esc(a.dischargeSummary.by)+(a.dischargeSummary.final?" · final":" · draft")+'</small>':"")+'</h3><div class="pb" id="ds">'+
  DIS.map(([k,r])=>fld(k,k,{rows:r,v:ds[k]||(k==="Final diagnosis"?a.reason:"")})).join("")+
- '<div class="acts">'+(isDoc()?'<button class="btn" id="ad">Draft with AI</button><button class="btn" id="ad2" title="Replace every section with a fresh AI draft">Redraft all</button><button class="btn" id="sd">Save draft</button><button class="btn p" id="sf">Save final</button>':"")+'<button class="btn" id="pd">Print</button></div></div></div>';
+ '<div class="acts">'+(isDoc()?verBtn("discharge",a.id,a.dischargeSummary?.versions)+'<button class="btn" id="ad">Draft with AI</button><button class="btn" id="ad2" title="Replace every section with a fresh AI draft">Redraft all</button><button class="btn" id="sd">Save draft</button><button class="btn p" id="sf">Save final</button>':"")+'<button class="btn" id="pd">Print</button></div></div></div>';
  if(isDoc()){
   $("#sd").onclick=()=>ipRec("discharge",{fields:readForm($("#ds")),final:false});$("#sf").onclick=()=>ipRec("discharge",{fields:readForm($("#ds")),final:true});
   $("#ad").onclick=async()=>{$("#ad").disabled=true;$("#ad").textContent="Writing…";
@@ -4923,11 +5103,30 @@ const DDI=[
  ["lith","nsaid","Major","Lithium toxicity."],["lith","acei","Major","Lithium toxicity."],["lith","thz","Major","Lithium toxicity."],
  ["valp","carba","Major","Valproate level falls; seizures."],["metf","contrast","Moderate","Hold metformin around iodinated contrast if eGFR is low."],
  ["aminog","loop","Moderate","Ototoxicity and nephrotoxicity."],["aminog","vanc","Moderate","Nephrotoxicity."],["ppi","clop","Minor","Omeprazole/esomeprazole reduce clopidogrel effect; prefer pantoprazole."],["tetra","ppi","Minor","Take doxycycline 2 h apart from antacids/iron/calcium."]];
-const ALLERGY_X=[[/penicillin|amoxi|ampi|cillin/,["pen","carba","ceph"],"Penicillin allergy: avoid penicillins. Cephalosporins and carbapenems have a small cross-reaction risk."],[/sulfa|sulpha|cotrimox/,["sulfa"],"Sulfa allergy."],[/ceph|cef/,["ceph","pen"],"Cephalosporin allergy."],[/nsaid|aspirin|ibuprofen|diclofenac/,["nsaid"],"NSAID / aspirin allergy or intolerance."],[/quinolone|cipro|levo|oflox/,["quin"],"Fluoroquinolone allergy."],[/macrolide|azithro|clarithro|erythro/,["macro"],"Macrolide allergy."]];
+const BRANDS=${JSON.stringify(BRANDS)},ALG=${JSON.stringify(ALLERGY_GROUPS)}; // from server/safety.js
+const canonDrug=t=>String(t||"").toLowerCase().replace(/[a-z]+/g,w=>Object.prototype.hasOwnProperty.call(BRANDS,w)?w+" "+BRANDS[w]:w);
+// The notes were already cleaned by the server ("nil" and the like removed).
+const DWORD=/^(tablets?|capsules?|syrup|injection|suspension|cream|ointment|drops|sodium|potassium|chloride|hydrochloride|phosphate|sulphate|sulfate|maleate|acid|forte|allerg(y|ic|ies)|drugs|medicine|reaction|severe)$/;
+function allergyOf(name,notes){const al=canonDrug(notes),g=canonDrug(name);if(!al||!g.trim())return null;
+ for(const x of ALG)if(new RegExp(x[1]).test(al)&&new RegExp(x[2]).test(g))return ["Major",name+': patient has a recorded allergy: "'+notes+'" ('+x[4]+" group). Avoid."];
+ const w=(g.match(/[a-z]{5,}/g)||[]).find(w=>!DWORD.test(w)&&new RegExp("\\b"+w+"\\b").test(al));if(w)return ["Major",name+': patient has a recorded allergy: "'+notes+'". Avoid.'];
+ for(const x of ALG)if(x[3]&&new RegExp(x[1]).test(al)&&new RegExp(x[3]).test(g))return ["Major",name+": possible cross-reaction with the recorded "+x[4].toLowerCase()+' allergy ("'+notes+'").'];return null}
 const RENAL={metf:[30,45,"Metformin: stop if eGFR below 30; max 1 g a day if 30-45."],nsaid:[30,60,"NSAIDs: avoid in reduced kidney function."],su:[30,60,"Sulfonylurea: hypoglycaemia risk; prefer gliclazide in low dose."],aminog:[60,90,"Aminoglycoside: dose by level / extend the interval."],vanc:[50,90,"Vancomycin: dose by level."],ksp:[30,45,"Spironolactone: high potassium; avoid if eGFR below 30."],dig:[30,60,"Digoxin: reduce the dose."],tmp:[15,30,"Cotrimoxazole: halve the dose if eGFR 15-30."],allop:[30,60,"Allopurinol: lower dose."],lith:[30,60,"Lithium: avoid or reduce."],
  gaba:[30,60,"Gabapentin/pregabalin: reduce the dose."],enox:[30,30,"Enoxaparin: 1 mg/kg once daily if CrCl below 30."],nitro:[45,45,"Nitrofurantoin: avoid if eGFR below 45."],tram:[30,30,"Tramadol: 12-hourly, max 200 mg a day if CrCl below 30."],acyc:[25,50,"Acyclovir / valacyclovir: reduce the dose."],levo:[50,50,"Levofloxacin / ciprofloxacin: reduce the dose."],dabi:[30,50,"Dabigatran / rivaroxaban / apixaban: check dose for kidney function."]};
 Object.assign(DCLS,{gaba:/gabapentin|pregabalin/,enox:/enoxaparin/,nitro:/nitrofurantoin/,tram:/tramadol/,acyc:/acyclovir|valacyclovir|aciclovir/,levo:/levofloxacin|ciprofloxacin/,dabi:/dabigatran|rivaroxaban|apixaban/,contrast:/iohexol|iopamidol|contrast/});
-const PAED={paracet:[15,"mg/kg/dose 6-hourly (max 60 mg/kg/day)"],ibu:[10,"mg/kg/dose 8-hourly (max 40 mg/kg/day)"],amox:[25,"mg/kg/dose 12-hourly (40-90 mg/kg/day)"],azith:[10,"mg/kg once daily"],cefix:[8,"mg/kg/day in 1-2 doses"],ondan:[0.15,"mg/kg/dose (max 4 mg)"],cetir:[0.25,"mg/kg/day"],dom:[0.25,"mg/kg/dose (max 3 doses a day)"]};
+// [usual mg/kg per dose, text, most mg/kg in one dose, most mg/kg in a day, most mg in one dose]
+const PAED={paracet:[15,"mg/kg/dose 6-hourly (max 60 mg/kg/day)",15,60,1000],ibu:[10,"mg/kg/dose 8-hourly (max 40 mg/kg/day)",10,40,400],amox:[25,"mg/kg/dose 12-hourly (40-90 mg/kg/day)",45,90,1000],azith:[10,"mg/kg once daily",10,12,500],cefix:[8,"mg/kg/day in 1-2 doses",8,8,400],ondan:[0.15,"mg/kg/dose (max 4 mg)",0.15,0.6,4],cetir:[0.25,"mg/kg/day",0.25,0.25,10],dom:[0.25,"mg/kg/dose (max 3 doses a day)",0.25,0.75,10]};
+/** Milligrams in one dose, from "650 mg", or the strength and "1 tab" / "½ tab" / "5 ml". null = can't be read. */
+function mgPerDose(i){const num=t=>{t=String(t||"").replace(/(\\d)\\s*½/g,"$1.5").replace(/½/g,"0.5").replace(/¼/g,"0.25").replace(/(\\d+)\\s*\\/\\s*(\\d+)(?=\\s*(tab|cap|$))/i,(m,a,b)=>a/b);const m=t.match(/[\\d.]+/);return m?parseFloat(m[0]):NaN};
+ const mg=t=>{const m=String(t||"").match(/([\\d.]+)\\s*(mg|g|gm|mcg)\\b/i);return m?parseFloat(m[1])*({mg:1,g:1000,gm:1000,mcg:0.001})[m[2].toLowerCase()]:NaN};
+ const d=String(i.dose||""),st=[i.strength,i.generic].map(x=>String(x||"")).find(x=>mg(x)>0)||"";
+ const one=mg(d);if(one>0)return one;const s1=mg(st);if(!(s1>0))return null;
+ const ml=/([\\d.½¼]+)\\s*ml\\b/i.exec(d);if(ml){const per=/\\/\\s*([\\d.]*)\\s*ml/i.exec(st);return per?s1/(parseFloat(per[1])||1)*num(ml[1]):null}
+ if(/tsp|drop|puff|sachet/i.test(d)||/\\/\\s*[\\d.]*\\s*ml/i.test(st))return null;
+ const n=d.trim()?num(d):1;return n>0?s1*n:null}
+/** Doses in a day from "1-0-1", "TDS", "Q6H"; null = can't be read or as needed. */
+function dosesPerDay(f){f=String(f||"").toUpperCase().replace(/\\./g,"").trim();if(/^[\\d½¼\\s.-]+$/.test(f)&&f.includes("-"))return f.split("-").filter(x=>x.trim()&&x.trim()!=="0").length;
+ const q=f.match(/(?:Q|EVERY)\\s*(\\d+)\\s*H/)||f.match(/^(\\d+)\\s*(?:TH|HRLY|HOURLY|-HOURLY)/);if(q)return Math.round(24/q[1]);return {OD:1,HS:1,STAT:1,BD:2,BID:2,TDS:3,TID:3,QID:4,QDS:4}[f.split(" ")[0]]||null}
 const PAEDRE={paracet:/paracetamol/,ibu:/ibuprofen/,amox:/amoxicillin/,azith:/azithromycin/,cefix:/cefixime/,ondan:/ondansetron/,cetir:/cetirizine/,dom:/domperidone/};
 const PAED_AVOID=[[/aspirin/,16,"Aspirin under 16 years: Reye's syndrome."],[/quinolone|ciprofloxacin|levofloxacin|ofloxacin|norfloxacin/,18,"Fluoroquinolones in children: use only if no alternative."],[/doxycycline|tetracycline/,8,"Tetracyclines under 8 years: teeth staining."],[/codeine|tramadol/,12,"Codeine / tramadol under 12 years: breathing depression."],[/promethazine/,2,"Promethazine under 2 years: fatal breathing depression."],[/loperamide/,6,"Loperamide in young children: avoid."],[/nimesulide/,12,"Nimesulide is banned under 12 years in India."],[/metoclopramide/,1,"Metoclopramide in infants: avoid."]];
 const OLD_AVOID=[[DCLS.benzo,"Benzodiazepines in the elderly: falls, confusion (Beers)."],[/amitriptyline|chlorpheniramine|promethazine|hydroxyzine|diphenhydramine|dicyclomine/,"Strongly anticholinergic: confusion, retention, falls (Beers)."],[/glibenclamide/,"Glibenclamide in the elderly: prolonged hypoglycaemia; prefer gliclazide."],[DCLS.nsaid,"NSAIDs in the elderly: GI bleed and kidney injury; add PPI or avoid."]];
@@ -4935,7 +5134,7 @@ const HEP={/* drugs to avoid or reduce in liver disease */ metf:"Metformin: lact
 function classesOf(g){g=String(g||"").toLowerCase();if(DCLS.nsaid.test(g))g+=" nsaid";return Object.keys(DCLS).filter(k=>DCLS[k].test(g))}
 function egfrCalc(cr,age,sex){cr=+cr;age=+age;if(!cr||!age)return null;const f=/^f/i.test(sex||""),k=f?0.7:0.9,a=f?-0.241:-0.302;return Math.round(142*Math.pow(Math.min(cr/k,1),a)*Math.pow(Math.max(cr/k,1),-1.2)*Math.pow(0.9938,age)*(f?1.012:1))}
 function drugCheck(items,ctx){const out=[],add=(sev,kind,msg)=>{if(!out.some(o=>o.msg===msg))out.push({sev,kind,msg})};
- const L=items.map(i=>({name:[i.generic,i.strength].filter(Boolean).join(" "),g:String(i.generic||"").toLowerCase(),c:classesOf(i.generic),i}));
+ const L=items.map(i=>({name:[i.generic,i.strength].filter(Boolean).join(" "),g:canonDrug(i.generic).replace(/^(tab|tablet|cap|capsule|syp|syrup|inj|injection|susp|drops?)\\.?\\s+/,""),c:classesOf(canonDrug(i.generic)),i}));
  // duplicates
  const seen={};L.forEach(x=>{const k=x.g.replace(/\\s+\\d.*$/,"");if(k&&seen[k])add("Moderate","Duplicate",x.i.generic+" is prescribed twice.");seen[k]=1});
  ["ppi","nsaid","statin","acei","arb","bb","benzo","opioid","su"].forEach(c=>{const h=L.filter(x=>x.c.includes(c));if(h.length>1&&!(c==="nsaid"&&h.every(x=>DCLS.aspirin.test(x.g))))add("Moderate","Duplicate","Two drugs of the same group: "+h.map(x=>x.i.generic).join(" + "))});
@@ -4944,7 +5143,7 @@ function drugCheck(items,ctx){const out=[],add=(sev,kind,msg)=>{if(!out.some(o=>
   if((L[a].c.includes(p)&&L[b].c.includes(q))||(L[a].c.includes(q)&&L[b].c.includes(p))){if(p==="nsaid"&&(q==="nsaid")) continue;add(sev,"Interaction",L[a].i.generic+" + "+L[b].i.generic+": "+msg)}}
  const tw=L.some(x=>x.c.includes("nsaid")&&!DCLS.aspirin.test(x.g))&&L.some(x=>x.c.includes("acei")||x.c.includes("arb"))&&L.some(x=>x.c.includes("loop")||x.c.includes("thz"));if(tw)add("Major","Interaction","Triple whammy: NSAID + ACE inhibitor/ARB + diuretic. High risk of acute kidney injury.");
  // allergy
- const al=String(ctx.allergy||"").toLowerCase();if(al&&!/^(nil|none|no|nkda|nkda\\.?|no known.*)$/.test(al.trim())){L.forEach(x=>{if(x.g&&al.includes(x.g.split(" ")[0]))add("Major","Allergy","Patient is allergic to "+x.i.generic+".");ALLERGY_X.forEach(([re,cl,msg])=>{if(re.test(al)&&cl.some(c=>x.c.includes(c)))add("Major","Allergy",x.i.generic+": "+msg)})})}
+ L.forEach(x=>{const h=allergyOf(x.i.generic||"",ctx.allergy||"");if(h)add(h[0],"Allergy",h[1])});
  // kidney
  const e=ctx.egfr;if(e!=null){L.forEach(x=>Object.entries(RENAL).forEach(([c,[hard,soft,msg]])=>{if(x.c.includes(c)&&e<soft)add(e<hard?"Major":"Moderate","Kidney","eGFR "+e+": "+msg)}))}
  if(ctx.k>5.5)L.forEach(x=>{if(["acei","arb","ksp","kcl"].some(c=>x.c.includes(c)))add("Major","Kidney","Potassium "+ctx.k+": "+x.i.generic+" raises potassium further.")});
@@ -4954,17 +5153,21 @@ function drugCheck(items,ctx){const out=[],add=(sev,kind,msg)=>{if(!out.some(o=>
  if(ctx.pregnant)L.forEach(x=>{if(x.c.includes("teratogen"))add("Major","Pregnancy",x.i.generic+": avoid in pregnancy (harm to the baby).");if(x.c.includes("nsaid")&&!DCLS.aspirin.test(x.g))add("Major","Pregnancy",x.i.generic+": NSAIDs are avoided in pregnancy, especially after 20 weeks.");if(x.c.includes("quin")||x.c.includes("tetra")||x.c.includes("aminog"))add("Moderate","Pregnancy",x.i.generic+": avoid in pregnancy if there is an alternative.")});
  // age
  const age=parseFloat(ctx.age);if(age<18){PAED_AVOID.forEach(([re,lim,msg])=>{L.forEach(x=>{if(re.test(x.g)&&age<lim)add("Major","Child",msg)})});
-  if(ctx.weight)L.forEach(x=>Object.entries(PAEDRE).forEach(([k,re])=>{if(re.test(x.g)){const [mgkg,txt]=PAED[k],w=+ctx.weight,want=Math.round(mgkg*w*10)/10,got=parseFloat(String(x.i.dose||"").match(/[\\d.]+\\s*mg/i)?.[0]||"");add(got&&(got>want*1.25)?"Major":"Info","Child dose",x.i.generic+": "+txt+" → about "+want+" mg per dose for "+w+" kg"+(got?" (written: "+got+" mg)":""))}}));
-  else add("Info","Child dose","Enter the child's weight in vitals for weight-based dose checks.")}
+  if(ctx.weight)L.forEach(x=>Object.entries(PAEDRE).forEach(([k,re])=>{if(re.test(x.g)){const [mgkg,txt,hi1,hiDay,cap]=PAED[k],w=+ctx.weight,R=n=>Math.round(n*10)/10,want=R(Math.min(mgkg*w,cap)),most=Math.min(hi1*w,cap),got=mgPerDose(x.i),n=dosesPerDay(x.i.frequency),adv=x.i.generic+": "+txt+" → about "+want+" mg per dose for "+w+" kg";
+   if(got==null)add("Moderate","Child dose",adv+". The dose written could not be read in mg, so it was NOT checked. Write the strength and dose.");
+   else if(got>most*1.1)add("Major","Child dose","TOO HIGH: "+adv+". Written: "+R(got)+" mg per dose, "+R(got/most)+" times the most allowed ("+R(most)+" mg).");
+   else if(n&&got*n>hiDay*w*1.1)add("Major","Child dose","TOO MUCH IN A DAY: "+x.i.generic+" "+R(got)+" mg × "+n+" = "+R(got*n)+" mg a day. The most for "+w+" kg is "+R(hiDay*w)+" mg a day.");
+   else add("Info","Child dose",adv+" (written: "+R(got)+" mg)")}}));
+  else if(L.length)add("Moderate","Child dose","Child doses were NOT checked. Enter the child's weight in vitals for weight-based dose checks.")}
  if(age>=65)OLD_AVOID.forEach(([re,msg])=>L.forEach(x=>{if(re.test(x.g)||x.c.some(c=>DCLS[c]===re))add("Moderate","Elderly",msg)}));
  const rank={Major:0,Moderate:1,Minor:2,Info:3};return out.sort((a,b)=>rank[a.sev]-rank[b.sev])}
 let DSCTX=null;
-async function drugCtx(){const v=C.visit,p=C.patient||v.patient||{};if(DSCTX&&DSCTX.vid===v.id)return DSCTX;
- const vit=Object.assign({},(v.triage||{}).vitals||{});let vals=[];try{vals=(await api("/api/hmis/labvalues",{visitId:v.id})).values||[]}catch{}
+async function drugCtx(){const v=C.visit,p=C.patient||v.patient||{};const allergy=C.allergyAll??C.flags?.allergy??"";if(DSCTX&&DSCTX.vid===v.id&&!DSCTX.failed)return Object.assign(DSCTX,{allergy,age:p.age,sex:p.sex,weight:latestVitals().weight||((v.triage||{}).vitals||{}).weight||""});
+ const vit=Object.assign({},(v.triage||{}).vitals||{});let vals=[],failed=false;try{vals=(await api("/api/hmis/labvalues",{visitId:v.id})).values||[]}catch{failed=true}
  const val=id=>{const r=vals.find(x=>x.ref===id);return r?parseFloat(r.value):null};
  const cr=val("creat");let egfr=val("egfr");if(egfr==null&&cr)egfr=egfrCalc(cr,p.age,p.sex);
  const txt=JSON.stringify([v.rx&&v.rx.dx,(v.work||{}).finalDx,(v.work||{}).provisional,v.complaints,p.notes]).toLowerCase();
- DSCTX={vid:v.id,age:p.age,sex:p.sex,allergy:p.allergy||"",weight:vit.weight||"",egfr,cr,k:val("k"),liver:/cirrho|hepatic failure|liver failure|chronic liver|hepatitis/.test(txt)||(val("alt")>200),pregnant:/^f/i.test(p.sex||"")&&/pregnan|antenatal|gravida|\\bpog\\b|\\bg\\d+p\\d/.test(txt)};return DSCTX}
+ DSCTX={vid:v.id,failed,age:p.age,sex:p.sex,allergy,weight:latestVitals().weight||vit.weight||"",egfr,cr,k:val("k"),liver:/cirrho|hepatic failure|liver failure|chronic liver|hepatitis/.test(txt)||(val("alt")>200),pregnant:/^f/i.test(p.sex||"")&&/pregnan|antenatal|gravida|\\bpog\\b|\\bg\\d+p\\d/.test(txt)};return DSCTX}
 const _paneMeds=paneMeds;
 paneMeds=async function(){await _paneMeds();const pane=$("#pane"),pb=$(".panel .pb",pane);if(!pb)return;const ctx=await drugCtx();
  const box=document.createElement("div");box.id="dsafe";box.style.cssText="margin:10px 0";pb.insertBefore(box,$(".acts",pb));
@@ -4979,7 +5182,7 @@ paneMeds=async function(){await _paneMeds();const pane=$("#pane"),pb=$(".panel .
  draw();$("#rb").addEventListener("change",draw);$("#rb").addEventListener("input",()=>{clearTimeout(box._t);box._t=setTimeout(draw,600)});
  const add=$("#add");add&&add.addEventListener("click",()=>setTimeout(draw,50));
  // warn before sending a prescription with a major problem
- const snd=$("#snd");if(snd){const orig=snd.onclick;snd.onclick=()=>{const m=drugCheck(items(),ctx).filter(x=>x.sev==="Major");if(m.length&&!confirm("Drug safety found "+m.length+" major problem(s):\\n\\n"+m.map(x=>"• "+x.msg).join("\\n")+"\\n\\nSend to the pharmacy anyway?"))return;orig()}}};
+ const snd=$("#snd");if(snd){const orig=snd.onclick;snd.onclick=async()=>{const m=drugCheck(items(),await drugCtx()).filter(x=>x.sev==="Major");if(m.length){const why=await askReason(m.map(x=>x.msg));if(!why)return;PASS={override:why,warnings:m.map(x=>x.msg)}}orig()}}};
 
 // ---------- body diagram: tap to mark pain, swelling, wound, scar and more ----------
 const BMT=[["Pain / tenderness","#d93025","●"],["Swelling / mass","#7b1fa2","◆"],["Wound / ulcer","#e65100","■"],["Scar","#455a64","✕"],["Rash / skin lesion","#c2185b","✱"],["Burn","#ff6f00","▲"],["Fracture / deformity","#1565c0","⬟"],["Incision / drain site","#00796b","✚"],["Numbness","#6d4c41","○"],["Other","#37474f","★"]];
@@ -5391,7 +5594,12 @@ function drawMenu(){
  nav.innerHTML=MENU.filter(([,,r,f])=>canSee(r)&&(!f||has(f))).map(([h,l])=>'<a href="#'+h+'" class="'+(cur===h||(h===""&&["v","ip"].includes(cur))||(h==="ot"&&cur==="ot")?"on":"")+'">'+l+'</a>').join("")+'<span class="sp"></span><button id="bell" title="Notifications">🔔<b id="bn"></b></button>';
  $("#bell").onclick=showBell;bellCount();
 }
-async function bellCount(){try{const r=await api("/api/notify/list");$("#bn").textContent=r.unread||"";$("#bn").style.display=r.unread?"inline-block":"none";window._notes=r.items}catch{}}
+async function bellCount(){try{const r=await api("/api/notify/list");$("#bn").textContent=r.unread||"";$("#bn").style.display=r.unread?"inline-block":"none";window._notes=r.items;critBar()}catch{}}
+/** Critical results stay on top of every screen until a doctor confirms seeing them. */
+function critBar(){let b=$("#crit");const L=ME.role==="doctor"||ME.role==="admin"?(window._notes||[]).filter(n=>n.critical&&!n.ack):[];if(!L.length){b&&b.remove();return}
+ if(!b){b=document.createElement("div");b.id="crit";b.setAttribute("role","alert");b.style.cssText="position:sticky;top:0;z-index:60;background:#9b1c1c;color:#fff;padding:8px 14px;max-height:40vh;overflow:auto";document.body.insertBefore(b,document.body.firstChild)}
+ b.innerHTML=L.map(n=>'<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:4px 0"><b style="flex:1;min-width:220px">'+esc(n.title)+'<br><span style="font-weight:400">'+esc(n.body)+' · '+tm(n.at)+'</span></b><button class="btn" style="background:#fff;color:#7a1212" data-co="'+esc(n.link)+'">Open chart</button><button class="btn" style="background:#fff;color:#7a1212" data-ca="'+esc(n.id)+'">Seen, I will act on it</button></div>').join("");
+ $$("[data-co]",b).forEach(x=>x.onclick=()=>{location.hash=x.dataset.co});$$("[data-ca]",b).forEach(x=>x.onclick=async()=>{x.disabled=true;try{await api("/api/critical/ack",{id:x.dataset.ca});bellCount()}catch(e){x.disabled=false;toast(e.message)}})}
 setInterval(()=>{if(document.visibilityState==="visible"&&ME.role)bellCount()},60000);
 function showBell(){const items=window._notes||[];const m=document.createElement("div");m.className="modal";
  m.innerHTML='<div><h3 style="margin-top:0">Notifications</h3>'+(items.length?items.map(n=>'<div class="note" style="margin-bottom:6px;cursor:pointer;'+(n.read?"opacity:.6":"")+'" data-l="'+esc(n.link)+'"><h5>'+esc(n.title)+'</h5><div>'+esc(n.body)+'</div><div class="m">'+tm(n.at)+'</div></div>').join(""):'<div class="empty">Nothing new.</div>')+'<div class="acts"><button class="btn p" id="nc">Close</button></div></div>';
@@ -5449,12 +5657,12 @@ async function viewFile(id){try{const f=await api("/api/files/get",{id});const u
 async function pageLab(){
  const kind=ME.role==="diagnostics"?"imaging":"lab";const o=(await api("/api/orders/list",{kind})).orders;
  $("#app").innerHTML=shell(ME.role==="diagnostics"?"Diagnostics":"Lab")+'';
- $("#mb").innerHTML='<div class="tbl-wrap"><table><thead><tr><th>Test</th><th>Patient</th><th>Ordered</th><th>Status</th><th>Files</th><th></th></tr></thead><tbody>'+(o.length?o.map(x=>'<tr data-id="'+x.id+'"><td><b>'+esc(x.test)+'</b><br><small>'+esc(x.modality||"Lab")+'</small></td><td>'+esc(x.patient?.name)+'<br><small>'+esc(x.patient?.id||"")+' · token '+esc(x.token)+'</small></td><td>'+tm(x.orderedAt)+'</td><td>'+(x.status==="reported"?'<span class="pill grn">Reported</span>':'<span class="pill amb">'+esc(x.status)+'</span>')+'</td><td>'+(x.files||[]).map((f,i)=>'<button class="btn" data-f="'+f+'">File '+(i+1)+'</button>').join(" ")+'</td><td style="white-space:nowrap"><button class="btn" data-up>Upload photo/PDF</button> '+(x.status!=="reported"?'<button class="btn p" data-rep>Enter report</button>':"")+'</td></tr>').join(""):'<tr><td colspan="6" class="empty">No orders.</td></tr>')+'</tbody></table></div>';
+ $("#mb").innerHTML='<div class="tbl-wrap"><table><thead><tr><th>Test</th><th>Patient</th><th>Ordered</th><th>Status</th><th>Files</th><th></th></tr></thead><tbody>'+(o.length?o.map(x=>'<tr data-id="'+x.id+'"><td><b>'+esc(x.test)+'</b><br><small>'+esc(x.modality||"Lab")+'</small></td><td>'+esc(x.patient?.name)+'<br><small>'+esc(x.patient?.id||"")+' · token '+esc(x.token)+'</small></td><td>'+tm(x.orderedAt)+'</td><td>'+(x.status==="reported"?'<span class="pill grn">Reported</span>':'<span class="pill amb">'+esc(x.status)+'</span>')+'</td><td>'+(x.files||[]).map((f,i)=>'<button class="btn" data-f="'+f+'">File '+(i+1)+'</button>').join(" ")+'</td><td style="white-space:nowrap"><button class="btn" data-up>Upload photo/PDF</button> '+(x.status!=="reported"?'<button class="btn p" data-rep>Enter report</button>':'<button class="btn" data-rep>Correct report</button>'+(x.versions?" "+verBtn("order",x.id,x.versions):""))+'</td></tr>').join(""):'<tr><td colspan="6" class="empty">No orders.</td></tr>')+'</tbody></table></div>';
  $$("[data-f]").forEach(b=>b.onclick=()=>viewFile(b.dataset.f));
  $$("[data-up]").forEach(b=>b.onclick=async()=>{const x=o.find(y=>y.id===b.closest("tr").dataset.id);if(await uploadFor({orderId:x.id,patientId:x.patient?.id,visitId:x.visitId}))pageLab()});
  $$("[data-rep]").forEach(b=>b.onclick=()=>{const x=o.find(y=>y.id===b.closest("tr").dataset.id);const m=document.createElement("div");m.className="modal";
-  m.innerHTML='<div><h3 style="margin-top:0">'+esc(x.test)+' · '+esc(x.patient?.name)+'</h3><div id="rf">'+fld("result",kind==="imaging"?"Findings":"Results (values with units and ranges)",{rows:8})+fld("impression",kind==="imaging"?"Impression":"Comment",{rows:2})+'</div><div class="acts"><button class="btn" id="rc">Cancel</button><button class="btn p" id="rs">Send report</button></div></div>';
-  document.body.appendChild(m);$("#rc",m).onclick=()=>m.remove();$("#rs",m).onclick=async()=>{const f=readForm($("#rf",m));try{await api("/api/orders/update",{id:x.id,status:"reported",result:f.result,impression:f.impression});m.remove();toast("Report sent to the doctor");pageLab()}catch(e){toast(e.message)}}});
+  m.innerHTML='<div><h3 style="margin-top:0">'+esc(x.test)+' · '+esc(x.patient?.name)+'</h3><div id="rf">'+fld("result",kind==="imaging"?"Findings":"Results (values with units and ranges)",{rows:8,v:x.result||""})+fld("impression",kind==="imaging"?"Impression":"Comment",{rows:2,v:x.impression||""})+'<label style="display:flex;gap:8px;align-items:center;padding:6px 0"><input type="checkbox" id="rcr"> Critical: alert the doctor now</label><p style="font-size:12px;color:var(--muted);margin:0">Critical blood values are found automatically.</p></div><div class="acts"><button class="btn" id="rc">Cancel</button><button class="btn p" id="rs">Send report</button></div></div>';
+  document.body.appendChild(m);$("#rc",m).onclick=()=>m.remove();$("#rs",m).onclick=async()=>{const f=readForm($("#rf",m));try{await api("/api/orders/update",{id:x.id,status:"reported",result:f.result,impression:f.impression,critical:$("#rcr",m).checked});m.remove();toast("Report sent to the doctor");pageLab()}catch(e){toast(e.message)}}});
 }
 
 // ---------- accounts ----------
